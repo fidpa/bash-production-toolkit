@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Path Calculator Library
-# Version: 1.0.0
+# Version: 1.0.1
 #
 # Purpose:
 #   Utilities for path manipulation in documentation and file management:
@@ -27,7 +27,20 @@
 #   PROJECT_ROOT   - Project root for relative path calculation
 #   PC_DISABLE_LOGGING - Disable logging.sh integration
 #
+# Output:
+#   Results go to stdout, diagnostics always to stderr, so captures like
+#   rel=$(calculate_relative_path ...) never contain log lines.
+#
 # Changelog:
+#   v1.0.1 (2026-10-03): Bug fixes
+#     - FIX: pc_log_error()/pc_log_debug() were only defined when logging.sh was
+#       NOT found. With the toolkit layout logging.sh is always found, so every
+#       error or debug message (and the self-test) ended in "command not found".
+#       Both helpers are now always defined: with logging.sh they delegate to
+#       log_error()/log_debug(), redirected to stderr; without it they echo to stderr
+#     - FIX: VERBOSE=true shows debug output in both modes, as documented
+#     - FIX: Calling a function without arguments under 'set -u' aborted the
+#       caller with "unbound variable" instead of returning 1 with an error
 #   v1.0.0 (2026-01-01): Initial public release
 
 # Include guard
@@ -41,12 +54,34 @@ readonly PATH_CALCULATOR_LOADED=true
 # Optional: Use logging.sh if available
 if [[ -f "${BASH_SOURCE[0]%/*}/../foundation/logging.sh" ]] && [[ -z "${PC_DISABLE_LOGGING:-}" ]]; then
     source "${BASH_SOURCE[0]%/*}/../foundation/logging.sh" 2>/dev/null || true
+fi
+
+if [[ -z "${PC_DISABLE_LOGGING:-}" ]] && declare -F log_error >/dev/null 2>&1 \
+    && declare -F log_debug >/dev/null 2>&1; then
     readonly PC_HAS_LOGGING=true
 else
     readonly PC_HAS_LOGGING=false
-    pc_log_debug() { [[ "${VERBOSE:-false}" == "true" ]] && echo "[DEBUG] $*" >&2; }
-    pc_log_error() { echo "[ERROR] $*" >&2; }
 fi
+
+# Internal log helpers - always defined. Their output is redirected to stderr
+# (logging.sh before v3.0.0 wrote to stdout) to keep function results clean.
+pc_log_debug() {
+    if [[ "${VERBOSE:-false}" == "true" ]]; then
+        echo "[DEBUG] $*" >&2
+    elif [[ "$PC_HAS_LOGGING" == "true" ]]; then
+        log_debug "$*" >&2
+    fi
+    return 0
+}
+
+pc_log_error() {
+    if [[ "$PC_HAS_LOGGING" == "true" ]]; then
+        log_error "$*" >&2
+    else
+        echo "[ERROR] $*" >&2
+    fi
+    return 0
+}
 
 # ============================================================================
 # PUBLIC API
@@ -67,8 +102,8 @@ fi
 #   # Output: ../reference/api.md
 #
 calculate_relative_path() {
-    local source="$1"
-    local target="$2"
+    local source="${1:-}"
+    local target="${2:-}"
 
     if [[ -z "$source" ]] || [[ -z "$target" ]]; then
         pc_log_error "calculate_relative_path: source and target required"
@@ -78,14 +113,14 @@ calculate_relative_path() {
     # Ensure absolute paths
     if [[ "$source" != /* ]]; then
         source="$(realpath -m "$source" 2>/dev/null)" || {
-            pc_log_error "Cannot resolve source path: $1"
+            pc_log_error "Cannot resolve source path: ${1:-}"
             return 1
         }
     fi
 
     if [[ "$target" != /* ]]; then
         target="$(realpath -m "$target" 2>/dev/null)" || {
-            pc_log_error "Cannot resolve target path: $2"
+            pc_log_error "Cannot resolve target path: ${2:-}"
             return 1
         }
     fi
@@ -114,7 +149,7 @@ calculate_relative_path() {
 #   Exit code 0 if valid, 1 otherwise
 #
 validate_path_exists() {
-    local path="$1"
+    local path="${1:-}"
     local expected_type="${2:-any}"
 
     if [[ -z "$path" ]]; then
@@ -159,7 +194,7 @@ validate_path_exists() {
 #   Anchor part (if present) to stderr
 #
 normalize_markdown_path() {
-    local path="$1"
+    local path="${1:-}"
 
     if [[ -z "$path" ]]; then
         pc_log_error "normalize_markdown_path: path required"
@@ -195,7 +230,7 @@ normalize_markdown_path() {
 #   Depth as integer (0 for root, 1 for single dir, etc.)
 #
 calculate_path_depth() {
-    local path="$1"
+    local path="${1:-}"
 
     [[ -z "$path" ]] && { pc_log_error "calculate_path_depth: path required"; return 1; }
 
@@ -223,7 +258,7 @@ calculate_path_depth() {
 #   Project-relative path (without leading /)
 #
 to_project_relative() {
-    local abs_path="$1"
+    local abs_path="${1:-}"
     local project_root="${2:-}"
 
     if [[ -z "$abs_path" ]]; then
@@ -276,7 +311,7 @@ to_project_relative() {
 #   Exit code 0 if inside docs, 1 otherwise
 #
 is_docs_path() {
-    local path="$1"
+    local path="${1:-}"
     local docs_dir="${2:-${PROJECT_ROOT:-}/docs}"
 
     if [[ -z "$path" ]]; then

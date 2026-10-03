@@ -13,19 +13,19 @@ This document describes the design patterns, dependencies, and conventions used 
          ▼                    ▼                    ▼
 ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
 │  smart-alerts   │  │ error-handling  │  │ device-detection│
-│    (v2.1.0)     │  │    (v1.0.1)     │  │    (v1.0.0)     │
+│    (v2.2.0)     │  │    (v1.1.0)     │  │    (v1.0.0)     │
 └────────┬────────┘  └────────┬────────┘  └─────────────────┘
          │                    │
          ▼                    ▼
 ┌─────────────────┐  ┌─────────────────┐
 │     alerts      │  │    logging      │◄─────────────────────┐
-│    (v2.0.0)     │  │    (v2.1.0)     │                      │
+│    (v2.1.0)     │  │    (v3.0.0)     │                      │
 └────────┬────────┘  └────────┬────────┘                      │
          │                    │                               │
          ▼                    ▼                               │
 ┌─────────────────────────────────────────┐          ┌────────┴────────┐
-│         secure-file-utils (v1.1.0)      │          │ path-calculator │
-│              (FOUNDATION)               │          │    (v1.0.0)     │
+│         secure-file-utils (v1.2.0)      │          │ path-calculator │
+│              (FOUNDATION)               │          │    (v1.0.1)     │
 └─────────────────────────────────────────┘          └─────────────────┘
 ```
 
@@ -80,7 +80,9 @@ source /path/to/error-handling.sh  # Also sources logging.sh internally
 ### Libraries vs Scripts
 
 **Libraries** (this toolkit):
-- Set NO file-scope shell flags (`set -e`/`-u`/`-o pipefail`) — a sourced library must not change the caller's shell options
+- Set NO file-scope shell flags (`set -e`/`-u`/`-o pipefail`) and no file-scope `umask` — a sourced library must not change the caller's shell options
+- Install no traps on load — an EXIT trap is opt-in (`LOG_PERFORMANCE=true`) or chained onto the caller's (`sfu_setup_wd_protection`), and `set -E` only comes with an explicit `set_error_traps` call
+- Keep stdout free for return values — log output goes to stderr
 - Written to be `set -u` clean, so they load safely under any caller flags
 - Return error codes instead of exiting
 - Never call `exit` directly
@@ -190,11 +192,11 @@ All libraries assume these are available:
 
 | Tool | Used By | Purpose |
 |------|---------|---------|
-| `jq` | smart-alerts.sh, logging.sh | JSON processing |
+| `jq` | smart-alerts.sh | JSON processing |
 | `curl` | alerts.sh | HTTP requests (webhook delivery) |
 | `yq` | device-detection.sh | YAML parsing |
-| `systemd-cat` | logging.sh | journald integration |
-| `logger` | logging.sh, simple-logging.sh | syslog integration |
+| `stat` | logging.sh | Journal detection (`/proc/<pid>/fd/2` against `JOURNAL_STREAM`) |
+| `logger` | simple-logging.sh | syslog integration |
 | `uuidgen` | logging.sh | Correlation ID generation |
 | `md5sum` | alerts.sh | Content hashing |
 | `gzip` | logging.sh | Log rotation compression |

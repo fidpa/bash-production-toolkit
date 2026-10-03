@@ -1,4 +1,4 @@
-# Alerts Library (v2.0.0)
+# Alerts Library (v2.1.0)
 
 Generic webhook alerting with rate limiting, severity auto-derivation, and recovery notifications.
 Works with any Slack-compatible webhook: Mattermost, Slack, Discord, or custom endpoints.
@@ -106,10 +106,23 @@ Send a rate-limited webhook alert. Severity and emoji are auto-derived from the 
 - Each `ALERT_TYPE` has an independent cooldown
 - Default: 30 minutes between identical alerts
 - Customize via `RATE_LIMIT_SECONDS`
+- Only a delivered alert uses up the cooldown: if delivery fails (including a missing
+  `ALERT_WEBHOOK_URL`), no timestamp is left behind and the next call for the same
+  `ALERT_TYPE` tries again instead of staying silent for `RATE_LIMIT_SECONDS`
+
+**Delivery:**
+- Success is judged by the HTTP status: only a `2xx` response counts as delivered.
+  curl's exit code is not used, because curl exits 0 on HTTP 4xx/5xx as well — a
+  webhook that rejects the message (revoked token, deleted channel) is a failure
+- curl retries transient errors (timeouts, HTTP 408, 429, 500, 502, 503, 504) up to
+  3 times, 2 seconds apart (`--max-time 10` per attempt); the final status decides
+- A failure is logged with its cause: `Webhook delivery failed: HTTP <code>`, or
+  `Webhook delivery failed: no HTTP response (DNS, TLS or timeout)` when no HTTP
+  response arrived at all (this also covers a refused connection)
 
 **Returns:**
-- 0: Alert sent or rate-limited (success)
-- 1: Error (delivery failure, missing `ALERT_WEBHOOK_URL`)
+- 0: Alert delivered (HTTP 2xx) or rate-limited (success)
+- 1: Error — missing `ALERT_WEBHOOK_URL`, no HTTP response, or any non-2xx HTTP status
 
 **Examples:**
 ```bash
@@ -136,7 +149,15 @@ send_alert "HEARTBEAT" "All systems nominal" "💚" ""
 send_recovery_alert "alert_type" "identifier" [message]
 ```
 
-Send recovery notification and clear state. Only sends if a prior state file exists.
+Send a recovery notification for `alert_type`+`identifier` and remove its marker file.
+It only sends if the marker file `${STATE_DIR}/.smart_<alert_type>_<identifier>` exists.
+
+> **The caller must create the marker.** Nothing in the toolkit writes this file —
+> neither `send_alert` nor smart-alerts.sh (which keeps its own state under
+> `SMART_ALERT_STATE_DIR`). Without it, `send_recovery_alert` returns 0 and sends
+> nothing. Create the marker yourself once the problem has been alerted (see the
+> example below). Both parts of the name are sanitized: every character outside
+> `a-zA-Z0-9_.-` is removed, so the marker must use the sanitized form.
 
 **Parameters:**
 | Parameter | Required | Default | Description |
@@ -146,20 +167,31 @@ Send recovery notification and clear state. Only sends if a prior state file exi
 | message | No | "Recovered" | Recovery message |
 
 **Behavior:**
-- Sends with `_RECOVERED` suffix (→ notice severity, 🔵)
-- Only sends if there was a previous state file
-- Clears stored state for this `alert_type`+`identifier`
-- Can be disabled via `ENABLE_RECOVERY_ALERTS=false`
+- No marker file: does nothing, returns 0
+- Marker file present: removes it, then calls
+  `send_alert "<alert_type>_RECOVERED" "<message>" "✅" "[Recovery]"` (notice severity,
+  fixed ✅ emoji and `[Recovery]` prefix) and returns its result
+- The marker is removed before sending, so a failed delivery is not retried by the
+  next call
+- The recovery goes through `send_alert`'s rate limit for `<alert_type>_RECOVERED`;
+  that type does not include the identifier, so two recoveries of the same
+  `alert_type` within `RATE_LIMIT_SECONDS` send only the first
+- `ENABLE_RECOVERY_ALERTS=false`: returns 0 without sending and leaves the marker in place
 
 **Example:**
 ```bash
-if systemctl is-active nginx; then
+marker="${STATE_DIR}/.smart_service_down_nginx"
+
+if systemctl is-active --quiet nginx; then
     send_recovery_alert "service_down" "nginx" "nginx is back online"
-else
-    # Use smart-alerts.sh send_smart_alert for state-change deduplication
-    send_alert "SERVICE_DOWN" "nginx is not running"
+elif send_alert "NGINX_DOWN" "nginx is not running"; then
+    # Alert delivered (or still in its cooldown): arm the recovery notification
+    touch "$marker"
 fi
 ```
+
+For grace periods and downtime-aware recovery without managing marker files, use
+`sa_register_event`/`sa_register_recovery` from [smart-alerts.sh](SMART_ALERTS.md).
 
 ### clear_rate_limit
 
@@ -183,8 +215,12 @@ The library stores state in `STATE_DIR`:
 $STATE_DIR/
 ├── .last_alert_BACKUP_FAILED      # Timestamp of last alert (rate limiting)
 ├── .last_alert_SERVICE_DOWN       # Per-alert-type rate limits
-└── .smart_service_down_nginx      # Per-identifier state (recovery tracking)
+└── .smart_service_down_nginx      # Recovery marker - created by the caller, not the library
 ```
+
+`.last_alert_*` files are written by `send_alert` and removed again when the delivery
+fails. `.smart_*` markers are only read and removed by `send_recovery_alert`; see
+[send_recovery_alert](#send_recovery_alert).
 
 ## Examples
 
@@ -226,8 +262,9 @@ SERVICES=("nginx" "postgresql" "redis")
 for service in "${SERVICES[@]}"; do
     if systemctl is-active --quiet "$service"; then
         send_recovery_alert "service_down" "$service" "${service} is running"
-    else
-        send_alert "SERVICE_DOWN" "${service} is not running"
+    elif send_alert "${service^^}_DOWN" "${service} is not running"; then
+        # Arm the recovery notification (send_recovery_alert needs this marker)
+        touch "${STATE_DIR}/.smart_service_down_${service}"
     fi
 done
 ```
@@ -277,6 +314,15 @@ export RATE_LIMIT_SECONDS=1800
 send_alert "CPU_HIGH" "..."    # Sent
 send_alert "CPU_HIGH" "..."    # Rate-limited for 30 min
 send_alert "DISK_HIGH" "..."   # Sent (different type)
+```
+
+### Failed Deliveries
+
+A failed delivery does not start the cooldown:
+
+```bash
+send_alert "BACKUP_FAILED" "..."   # Webhook answers HTTP 503 → returns 1, no timestamp kept
+send_alert "BACKUP_FAILED" "..."   # Next call tries again (not rate-limited)
 ```
 
 ### Inline Override

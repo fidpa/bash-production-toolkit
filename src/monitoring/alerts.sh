@@ -4,7 +4,18 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Alerts Library
-# Version: 2.0.0 (Updated: 24.02.2026)
+# Version: 2.1.0 (Updated: 03.10.2026)
+# Changelog v2.1.0 (03.10.2026): Delivery measured by HTTP status
+#   - FIX: Delivery success is judged by the HTTP status, not by curl's exit
+#     code. curl exits 0 on HTTP 4xx/5xx, so a webhook that rejected every
+#     message (revoked token, deleted channel, malformed payload) was logged
+#     as "Alert sent" and send_alert() returned 0
+#   - FIX: A failed delivery releases the rate-limit slot it had reserved, so
+#     the next call for the same alert type retries instead of staying silent
+#     for RATE_LIMIT_SECONDS
+#   - IMPROVED: Failure log names the HTTP status, or "no HTTP response" for
+#     DNS, TLS and timeout errors, so a dead webhook no longer looks like a
+#     network problem
 # Changelog v2.0.0 (24.02.2026): Webhook-Generic Backend (Breaking Change)
 #   - BREAKING: Removed Telegram delivery (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
 #   - BREAKING: Removed send_telegram_alert() - use send_alert() instead
@@ -157,13 +168,18 @@ _derive_severity() {
 # RATE LIMITING
 # ============================================================================
 
+_rate_limit_file() {
+    local safe_type
+    safe_type=$(_sanitize_alert_id "$1")
+    printf '%s' "${STATE_DIR}/.last_alert_${safe_type}"
+}
+
 # Atomically check and update rate limit (prevents TOCTOU race condition)
 # Returns 0 if alert is allowed, 1 if rate-limited
 _check_and_update_rate_limit() {
     local alert_type="$1"
-    local safe_type
-    safe_type=$(_sanitize_alert_id "$alert_type")
-    local rate_file="${STATE_DIR}/.last_alert_${safe_type}"
+    local rate_file
+    rate_file=$(_rate_limit_file "$alert_type")
     local now
     now=$(date +%s)
 
@@ -182,6 +198,13 @@ _check_and_update_rate_limit() {
     # Update timestamp atomically before sending (minimizes race window)
     _alerts_write_file "$now" "$rate_file"
     return 0
+}
+
+# Release the slot reserved by _check_and_update_rate_limit after a failed
+# delivery. The check only passes when no timestamp exists or the old one has
+# expired, so removing the file is equivalent to restoring the previous state.
+_release_rate_limit() {
+    rm -f "$(_rate_limit_file "$1")" 2>/dev/null || true
 }
 
 # ============================================================================
@@ -229,10 +252,24 @@ _send_webhook_message() {
         curl_args+=(--cacert "${ALERT_WEBHOOK_CACERT}")
     fi
 
-    if curl "${curl_args[@]}" > /dev/null 2>&1; then
+    # Judge delivery by the HTTP status, not by curl's exit code: curl exits 0
+    # on HTTP 4xx/5xx, so a webhook that rejects every message would otherwise
+    # count as delivered. 000 means no HTTP response (DNS, TLS, timeout).
+    # The status is appended as the last line of stdout. Do not switch to
+    # "-o /dev/null": on a retryable status (408, 429, 5xx) --retry has to
+    # truncate the output file, which fails on /dev/null - curl then aborts
+    # with exit 23 after the first attempt and prints no status at all.
+    local response http_code
+    response=$(curl "${curl_args[@]}" -w '\n%{http_code}' 2>/dev/null) || response=$'\n000'
+    http_code="${response##*$'\n'}"
+
+    if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
         return 0
+    elif [[ "$http_code" == "000" ]]; then
+        log_error "Webhook delivery failed: no HTTP response (DNS, TLS or timeout)"
+        return 1
     else
-        log_error "Webhook delivery failed"
+        log_error "Webhook delivery failed: HTTP ${http_code}"
         return 1
     fi
 }
@@ -297,6 +334,8 @@ send_alert() {
         return 0
     else
         log_error "Failed to send alert: $alert_type"
+        # Not delivered: give the rate-limit slot back so the next call retries
+        _release_rate_limit "$alert_type"
         return 1
     fi
 }
@@ -352,7 +391,7 @@ clear_rate_limit() {
 # ============================================================================
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    echo "Alerts Library v2.0.0"
+    echo "Alerts Library v2.1.0"
     echo ""
     echo "Required environment variables:"
     echo "  ALERT_WEBHOOK_URL - Slack-compatible webhook URL"

@@ -166,7 +166,7 @@ log_info "Starting backup to $BACKUP_TARGET"
 
 # Unlock backup target
 unlock_backup_target "$BACKUP_TARGET"
-log_success "Backup completed successfully"
+log_notice "Backup completed successfully"
 ```
 
 ### Multi-Device Detection
@@ -250,7 +250,7 @@ fi
 
 ## Requirements
 
-- **Bash 4.0+** - All libraries require Bash 4.0 or higher
+- **Bash 4.2+** - Required by `logging.sh` and everything that loads it
 - **Standard Unix utilities** - coreutils (mkdir, df, mountpoint, realpath)
 - **Optional**: Configuration files (`~/.device-config` for device-detection.sh)
 

@@ -7,6 +7,184 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-10-03: Logs reach the journal with their priority, and no library evaluates caller strings
+
+Under systemd, every line `logging.sh` wrote reached the journal at priority info, because
+the journal captured it from stdout. `journalctl -p warning` and `journalctl -p err` showed
+nothing, whatever the script logged. This release moves all log output to stderr and,
+when stderr is the journal, prefixes each line with its priority. That changes where log
+lines go and when a log file is written, so it is a major release; the upgrade notes at
+the end of this section list what a consumer has to do. In the same release,
+`error-handling.sh` stops passing caller-supplied strings to `eval`, and four further
+libraries take fixes that were found in production use.
+
+### Changed
+- **Breaking:** **`logging.sh` v3.0.0 writes all console output to stderr.** This covers
+  `log_*`, `log_json`, the `*_structured` variants and `LOG_FORMAT=compact`. stdout stays
+  free for what a function returns, so a function that logs inside `$(...)` no longer
+  hands its log lines to the caller as part of the result. `LOG_TO_STDOUT` keeps its name
+  and now switches console output on stderr on or off.
+- **Breaking:** **Under systemd, each log line reaches the journal with its own
+  priority.** When stderr is the journal stream (`JOURNAL_STREAM` matches file
+  descriptor 2), `logging.sh` writes `<N>[LEVEL] message`, one priority prefix per line of
+  a multi-line message, without its own timestamp, and ignores `LOG_TO_STDOUT`.
+  `journalctl -u <unit> -p warning` now shows warnings and errors only. Detection happens
+  on the first log call, not at source time, and needs `/proc` (Linux); elsewhere the
+  library stays in terminal mode.
+- **Breaking:** **`logging.sh` writes a log file only with `LOG_TO_FILE=true`.** The
+  default is `false`, for `log_json` as well. A terminal run with `LOG_TO_STDOUT=false`
+  still writes the file, so it never goes silent. `LOG_FILE` defaults to
+  `${LOG_DIR}/script.log`.
+- **Breaking:** **`LOG_TO_JOURNAL` and `log_to_journald_modern()`,
+  `log_to_journald_structured()` and `log_to_journald_legacy()` were removed.** The
+  journal no longer needs `systemd-cat` or `logger`. Setting `LOG_TO_JOURNAL=true` prints
+  a one-time warning on stderr and has no other effect. Structured `KEY=VALUE` fields are
+  appended to the message text instead of being sent as journald fields, and the journal
+  identifier is the process name or the unit's `SyslogIdentifier=`, not `SCRIPT_NAME`.
+- **Breaking:** **Sourcing `logging.sh` no longer installs an EXIT trap.**
+  `LOG_PERFORMANCE` defaults to `false`; with `LOG_PERFORMANCE=true`, set before
+  sourcing, the metrics line at exit comes back. A caller's own EXIT trap is no longer
+  replaced by default.
+- **Breaking:** **`logging.sh` needs Bash 4.2.** It formats timestamps with
+  `printf '%(...)T'` instead of a `date` call per line and already used `declare -g`.
+  `install.sh` checks for 4.2 now.
+- **Breaking:** **`handle_error` in `error-handling.sh` v1.1.0 runs its recovery action
+  only as a function.** `recovery_action` must name a defined function. A command string
+  is refused with an error, and the original exit code is returned; it is never passed to
+  `eval` (CWE-95). A string built from untrusted input used to run as shell code.
+- **Breaking:** **`safe_execute` in `error-handling.sh` v1.1.0 no longer evaluates its
+  command string.** It is deprecated. A bare function name is forwarded to
+  `safe_execute_fn()`; any other string is refused with return code 2 and a migration
+  hint, instead of failing silently.
+- **Sourcing `secure-file-utils.sh` v1.2.0 no longer changes the umask.** The library set
+  `umask 077` at file scope, which took effect in every script that sourced it, directly
+  or through `logging.sh` or `simple-logging.sh`, and in all of their child processes.
+  Its temp directory is created with a umask scoped to a subshell.
+- **`sfu_append_file` in `secure-file-utils.sh` v1.2.0 appends in place when the caller
+  can write the target.** It used to copy the whole file to a temp file and move it back
+  on every call. An existing file now keeps its mode, owner and inode, so `tail -f`,
+  hard links and logrotate keep working, and lines appended concurrently by another
+  writer are no longer lost. A crash mid-write can leave a partial last line. New files
+  are still created `600`. Symlinks and targets the caller cannot write keep the
+  copy-and-replace path; `sudo mv` is used only when the target directory is not
+  writable.
+- **`sfu_setup_wd_protection` in `secure-file-utils.sh` v1.2.0 chains its cleanup onto an
+  existing EXIT trap.** It replaced any EXIT trap set before it, including the metrics
+  handler of `logging.sh`, and its INT/TERM trap returned without re-raising, so a script
+  kept running after Ctrl-C or SIGTERM. The cleanup now runs first, the exit code is kept,
+  and signals terminate the script.
+- **`sfu_heredoc` in write mode ends the file with a newline**, like the heredoc itself.
+  A heredoc write followed by `sfu_heredoc --append` glued two lines together, and
+  Prometheus textfiles written this way lacked the final newline that node_exporter
+  requires.
+- **`send_alert` in `alerts.sh` v2.1.0 releases its rate-limit slot when delivery
+  fails.** The next call for the same alert type retries instead of staying silent for
+  `RATE_LIMIT_SECONDS`. A missing `ALERT_WEBHOOK_URL` also leaves no timestamp.
+- **The documentation states what the code does.** Every library page, `README.md`,
+  `docs/SETUP.md`, `docs/ARCHITECTURE.md`, `docs/TROUBLESHOOTING.md` and
+  `config/toolkit.env.example` follow the changes above. `docs/foundation/LOGGING.md` has
+  new "Output Channels" and "Migrating from v2.x" sections. Beyond this release's
+  changes: `send_recovery_alert` sends only when the caller has created the
+  `${STATE_DIR}/.smart_<type>_<id>` marker, and the docs now say so;
+  `sa_register_event` returns 0 in every case; `RECOVERY_MODE` is not read by any
+  function; `SMART_ALERT_AGGREGATION_WINDOW` is reserved and has no effect; `jq` is
+  required by `smart-alerts.sh` only; `path-calculator.sh` needs GNU `realpath`; and the
+  function lists in `src/foundation/README.md` name only functions that exist.
+- **`SECURITY.md` names 3.x as the supported line.** The 2.x line gets no backports,
+  including the `eval` fix above.
+
+### Added
+- **`safe_execute_cmd` and `safe_execute_fn` in `error-handling.sh` v1.1.0 run work
+  without `eval`.** `safe_execute_cmd "description" cmd arg...` takes the command as an
+  argument array, which is never re-parsed by the shell. `safe_execute_fn fn
+  "description" [recovery_fn]` runs a defined function with an optional recovery
+  function.
+- **`sa_cleanup_old_events [max_quiet_seconds]` in `smart-alerts.sh` v2.2.0.** An event
+  that alerted but never received `sa_register_recovery` stayed silent forever, because
+  its state file kept the "alerted" flag. The function drops events not seen within
+  `SMART_ALERT_QUIET_PERIOD` (default `3600`) without sending a recovery message, treats
+  unreadable state files as stale, and does nothing while `SMART_ALERT_ENABLED` is not
+  `true`. Call it periodically, next to `sa_check_pending_alerts`.
+- **`sfu_heredoc --perms MODE` in `secure-file-utils.sh` v1.2.0** sets the file mode in
+  write mode (default `600`).
+
+### Fixed
+- **`send_alert` in `alerts.sh` v2.1.0 reports a rejected alert as failed.** Delivery was
+  judged by curl's exit code, which is 0 on HTTP 4xx and 5xx, so a webhook that rejected
+  every message (revoked token, deleted channel, malformed payload) was logged as "Alert
+  sent". Only a 2xx status counts now, curl's retries still apply to retryable statuses,
+  and the error log names the HTTP status or "no HTTP response" for DNS, TLS and timeout
+  errors.
+- **`sfu_append_file` no longer leaves temp files behind** when copying the existing
+  target fails; repeated calls filled the temp directory with orphaned files.
+- **Sourcing `error-handling.sh` v1.1.0 twice is harmless.** The include guard
+  `_ERROR_HANDLING_LOADED`, documented in `docs/ARCHITECTURE.md`, was missing; a second
+  source printed six "readonly variable" errors and reset `ERROR_COUNT` and
+  `WARNING_COUNT` to 0.
+- **`path-calculator.sh` v1.0.1 logs its errors instead of failing on them.**
+  `pc_log_error` and `pc_log_debug` were only defined when `logging.sh` was not found,
+  which in the toolkit layout is never, so every error and debug path ended in "command
+  not found". Both are always defined now and write to stderr, and `VERBOSE=true` shows
+  debug output as documented.
+- **Calling a `path-calculator.sh` function without arguments returns 1** instead of
+  aborting a `set -u` caller with "unbound variable". `sfu_heredoc` returns 1 in that
+  case as well; `safe_execute_cmd` and `safe_execute_fn` return 2.
+- **`log_json` writes its file without `secure-file-utils.sh`.** It used the library's
+  append function only, so without it the JSON log file was never written.
+- **`examples/01-logging-basics.sh` shows its debug line.** It set `LOG_LEVEL=DEBUG` after
+  sourcing, when the level was already fixed. `examples/05-error-handling.sh` uses the
+  new wrappers and a recovery function.
+
+### Upgrade notes
+
+**logging.sh**, where log lines go:
+
+```bash
+# Before (v2.x): log lines on stdout, file written on every call
+./my-script.sh > run.log            # captured the log lines
+LOG_TO_JOURNAL=true ./my-script.sh  # sent lines to journald via systemd-cat
+
+# After (v3.0.0): log lines on stderr, file only on request
+./my-script.sh 2> run.log           # or: LOG_TO_FILE=true ./my-script.sh
+./my-script.sh 2>&1 | logger -t my-script   # cron: hand stderr to the journal
+# under systemd nothing is needed; journalctl -u <unit> -p warning works
+```
+
+- Pipes and redirects that captured log lines from stdout need `2>` or `2>&1`.
+- Scripts that relied on the log file set `LOG_TO_FILE=true` before sourcing.
+- Remove `LOG_TO_JOURNAL`. Under systemd, stderr is the journal; from cron, pipe stderr to
+  `logger`. Calls to `log_to_journald_*` fail with "command not found" and have to go.
+- `journalctl -t <SCRIPT_NAME>` no longer matches. Use `journalctl -u <unit>`, or set
+  `SyslogIdentifier=` in the unit.
+- Structured fields are part of the message text: query them with
+  `journalctl -u <unit> --grep 'KEY=VALUE'`.
+- For the metrics line at exit, set `LOG_PERFORMANCE=true` before sourcing.
+- Workarounds that redirected `log_*` to stderr inside `$(...)` functions can stay; they
+  are no longer needed.
+
+**error-handling.sh:**
+
+```bash
+# Before (v1.0.1): strings, evaluated
+safe_execute "docker start nginx" "Starting nginx" "docker restart nginx"
+handle_error 1 "Config missing" "app" "cp config.example config"
+
+# After (v1.1.0): argument arrays and function names, never evaluated
+safe_execute_cmd "Starting nginx" docker start nginx
+restore_default_config() { cp config.example config; }
+handle_error 1 "Config missing" "app" restore_default_config
+```
+
+**secure-file-utils.sh:** Directories created with a plain `mkdir` by `logging.sh`,
+`simple-logging.sh`, `alerts.sh`, `smart-alerts.sh` and `backup-safety.sh` follow the
+caller's umask now, typically `755` instead of `700`; file contents written through
+`sfu_*` stay `600`. Set a umask in the script, or create the directories beforehand, if
+they must stay private. Files written by `sfu_heredoc` end with a newline.
+
+**alerts.sh:** A webhook that answers with a non-2xx status now makes `send_alert` return
+1 and log an error, where it returned 0 before. A failing endpoint is retried on the
+next call instead of being rate-limited.
+
 ## [2.4.9] - 2026-08-29: The README states its limits, and the configuration matches the code
 
 ### Changed
@@ -472,7 +650,8 @@ documentation and a linting pipeline.
 - A CI pipeline running ShellCheck over the libraries
   (`.github/workflows/lint.yml`).
 
-[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.9...HEAD
+[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.9...v3.0.0
 [2.4.9]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.8...v2.4.9
 [2.4.8]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.7...v2.4.8
 [2.4.7]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.6...v2.4.7

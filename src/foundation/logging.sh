@@ -4,7 +4,27 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Advanced Logging Library
-# Version: 2.1.0 (Updated: 15.07.2026)
+# Version: 3.0.0 (Updated: 03.10.2026)
+# Changelog v3.0.0 (03.10.2026): Output channels reworked (ported from server repo) - BREAKING
+#   - BREAKING: Console output of all log_* functions (incl. log_json, the
+#     *_structured variants and LOG_FORMAT=compact) goes to stderr; stdout stays
+#     free for return values ($(func), --json pipes). LOG_TO_STDOUT keeps its
+#     name and now means "console output on/off" (compact honours it too)
+#   - BREAKING: Journal first - when stderr is the systemd journal stream
+#     ($JOURNAL_STREAM matches fd 2, detected on the first log call) every line
+#     is written with an sd-daemon "<N>" priority prefix and without its own
+#     timestamp, so journalctl -p warning/err works; LOG_TO_STDOUT is ignored there
+#   - BREAKING: File logging is opt-in via LOG_TO_FILE=true (default false, also
+#     for log_json). Exception: a terminal run with LOG_TO_STDOUT=false still
+#     writes the file, so it never goes silent
+#   - BREAKING: Removed LOG_TO_JOURNAL and the logger/systemd-cat backends
+#     (log_to_journald_modern/_structured/_legacy). Structured KEY=VALUE fields
+#     are appended to the message text, no longer sent as journald fields
+#   - BREAKING: LOG_PERFORMANCE defaults to false - sourcing no longer sets an
+#     EXIT trap; LOG_PERFORMANCE=true restores the metrics line at exit
+#   - FIX: log_json falls back to a plain append when secure-file-utils.sh is
+#     not available (the file was silently never written before)
+#   - NEW: _log_is_journal() and _log_emit() - one output sink for all levels
 # Changelog v2.1.0 (15.07.2026): Robustness fixes (ported from server repo review)
 #   - FIX: Removed INT/TERM trap - a trap without re-raise made sourcing scripts
 #     SURVIVE SIGTERM/SIGINT (systemd stop then needs SIGKILL after TimeoutStopSec)
@@ -41,13 +61,14 @@
 # Changelog v1.0.0 (01.01.2026): Initial public release
 #
 # Purpose:
-#   Enhanced logging with structured output, journald integration,
+#   Enhanced logging with structured output, journal-aware output channels,
 #   performance metrics, and log rotation for systemd-based Linux systems.
 #
 # Features:
 #   - 6 log levels: DEBUG, INFO, NOTICE, WARNING, ERROR, CRITICAL (RFC 5424 aligned)
 #   - Structured logging with KEY=VALUE fields
-#   - journald integration (systemd-cat, logger)
+#   - Journal first: correct priorities when run as a systemd service
+#   - Console output on stderr - stdout stays free for return values
 #   - JSON output format
 #   - Performance metrics tracking
 #   - Log rotation (manual via check_log_rotation)
@@ -61,20 +82,27 @@
 #   log_error "Failed to connect"
 #
 # Dependencies:
-#   - Bash 4.0+
+#   - Bash 4.2+ (printf %(...)T, declare -g)
 #   - Optional: secure-file-utils.sh (for atomic writes)
-#   - Optional: systemd (for journald)
+#   - Optional: systemd (journal priorities when stderr is the journal)
 #   - Optional: uuidgen (for correlation IDs)
 #
 # Configuration (environment variables):
 #   LOG_LEVEL        - Minimum level (default: INFO)
 #   LOG_FORMAT       - Output format: standard, json, compact
-#   LOG_TO_JOURNAL   - Enable journald (default: false)
-#   LOG_TO_STDOUT    - Output to terminal (default: true)
-#   LOG_FILE         - Custom log file path
+#   LOG_TO_STDOUT    - Console output on stderr (default: true; ignored under systemd)
+#   LOG_TO_FILE      - Also write LOG_FILE (default: false, opt-in)
+#   LOG_FILE         - Log file used by LOG_TO_FILE=true (default: ${LOG_DIR}/script.log)
+#   LOG_PERFORMANCE  - Log a metrics line at EXIT (default: false, sets an EXIT trap)
 #   LOG_DIR          - Log directory (default: /var/log)
 #   LOG_ROTATE_SIZE  - Rotation size (default: 10M)
 #   LOG_ROTATE_COUNT - Keep N rotated logs (default: 5)
+#
+# Output channels:
+#   under systemd   stderr is the journal: "<N>[LEVEL] msg", priority per line
+#   terminal        stderr "[HH:MM:SS] [LEVEL] msg" while LOG_TO_STDOUT=true
+#   file            only with LOG_TO_FILE=true, or a terminal run with
+#                   LOG_TO_STDOUT=false (otherwise that run would be silent)
 
 # Include guard
 if [[ "${_LOGGING_LOADED:-}" == "true" ]]; then
@@ -106,6 +134,11 @@ fi
 # CONFIGURATION
 # ============================================================================
 
+# LOG_TO_JOURNAL was removed in v3.0.0 - say so instead of silently ignoring it
+if [[ "${LOG_TO_JOURNAL:-}" == "true" ]]; then
+    echo "WARNING: logging.sh: LOG_TO_JOURNAL is no longer supported (v3.0.0) and is ignored - under systemd, stderr is the journal" >&2
+fi
+
 # Log levels (RFC 5424 aligned: 6 levels)
 readonly LOG_LEVEL_DEBUG=0
 readonly LOG_LEVEL_INFO=1
@@ -117,8 +150,8 @@ readonly LOG_LEVEL_CRITICAL=5
 # Defaults
 : "${LOG_LEVEL:=INFO}"
 : "${LOG_FORMAT:=standard}"
-: "${LOG_TO_JOURNAL:=false}"
-: "${LOG_TO_STDOUT:=true}"
+: "${LOG_TO_STDOUT:=true}"   # Console output on stderr (ignored under systemd)
+: "${LOG_TO_FILE:=false}"    # Opt-in file logging
 : "${LOG_ROTATE_SIZE:=10M}"
 : "${LOG_ROTATE_COUNT:=5}"
 : "${LOG_DIR:=/var/log}"
@@ -235,96 +268,6 @@ json_escape() {
 }
 
 # ============================================================================
-# JOURNALD INTEGRATION
-# ============================================================================
-
-log_to_journald_modern() {
-    local level="$1"
-    local message="$2"
-    local priority_prefix
-
-    # RFC 5424 / SD priorities
-    case "$level" in
-        DEBUG)    priority_prefix="<7>" ;;
-        INFO)     priority_prefix="<6>" ;;
-        NOTICE)   priority_prefix="<5>" ;;
-        WARNING|WARN) priority_prefix="<4>" ;;
-        ERROR)    priority_prefix="<3>" ;;
-        CRITICAL) priority_prefix="<2>" ;;
-        *)        priority_prefix="<6>" ;;
-    esac
-
-    if command -v systemd-cat &>/dev/null; then
-        echo "${priority_prefix}${message}" | systemd-cat -t "${SCRIPT_NAME:-script}"
-        return 0
-    fi
-    return 1
-}
-
-log_to_journald_structured() {
-    local level="$1"
-    shift
-    local message="$1"
-    shift
-    local fields=("$@")
-
-    local priority
-    case "$level" in
-        DEBUG)    priority="debug" ;;
-        INFO)     priority="info" ;;
-        NOTICE)   priority="notice" ;;
-        WARNING|WARN) priority="warning" ;;
-        ERROR)    priority="err" ;;
-        CRITICAL) priority="crit" ;;
-        *)        priority="info" ;;
-    esac
-
-    if command -v logger &>/dev/null; then
-        local logger_args=(
-            "--journald"
-            "MESSAGE=${message}"
-            "SYSLOG_IDENTIFIER=${SCRIPT_NAME:-script}"
-            "PRIORITY=${priority}"
-            "CORRELATION_ID=${CORRELATION_ID}"
-        )
-
-        for field in "${fields[@]}"; do
-            if [[ "$field" =~ ^[A-Z_][A-Z0-9_]*=.+$ ]]; then
-                logger_args+=("$field")
-            fi
-        done
-
-        logger "${logger_args[@]}" </dev/null 2>/dev/null
-        return 0
-    fi
-
-    log_to_journald_modern "$level" "$message"
-}
-
-log_to_journald_legacy() {
-    local level="$1"
-    local message="$2"
-    local priority
-
-    case "$level" in
-        DEBUG)    priority="debug" ;;
-        INFO)     priority="info" ;;
-        NOTICE)   priority="notice" ;;
-        WARNING|WARN) priority="warning" ;;
-        ERROR)    priority="err" ;;
-        CRITICAL) priority="crit" ;;
-        *)        priority="info" ;;
-    esac
-
-    if command -v logger &>/dev/null; then
-        # Close stdin to prevent journald hanging (same fix as structured variant)
-        logger -t "${SCRIPT_NAME:-script}" -p "daemon.$priority" "$message" </dev/null 2>/dev/null
-        return 0
-    fi
-    return 1
-}
-
-# ============================================================================
 # FILE LOGGING
 # ============================================================================
 
@@ -347,23 +290,66 @@ log_to_file() {
     fi
 }
 
+# ============================================================================
+# OUTPUT CHANNELS
+# ============================================================================
+
+# Is stderr the journal? systemd exports JOURNAL_STREAM=<dev>:<ino> for the
+# stream it connects to stdout/stderr. Only a match with fd 2 counts: CI jobs
+# and desktop terminals inherit the variable but write to a pipe or a pty.
+# Detected on first use, not at source time, because callers may source the
+# library with 2>/dev/null. Only a positive result is cached - a call made
+# while fd 2 is redirected must not stick.
+_log_is_journal() {
+    [[ "${_LOG_JOURNAL:-}" == "true" ]] && return 0
+    [[ -n "${JOURNAL_STREAM:-}" ]] || return 1
+    [[ "$(stat -L -c '%d:%i' "/proc/${BASHPID}/fd/2" 2>/dev/null)" == "$JOURNAL_STREAM" ]] || return 1
+    _LOG_JOURNAL=true
+    return 0
+}
+
+# Single output sink for all log_* functions
+# Usage: _log_emit LEVEL MESSAGE
+# Journal: "<N>[LEVEL] line" per line (journald reads the sd-daemon prefix, a
+# multi-line message would otherwise drop to priority 6 after its first line).
+# No own timestamp there - the journal has one.
+_log_emit() {
+    local level="$1"
+    local message="$2"
+    local to_file="${LOG_TO_FILE:-false}"
+
+    if _log_is_journal; then
+        local prio line
+        case "$level" in
+            DEBUG)        prio=7 ;;
+            INFO)         prio=6 ;;
+            NOTICE)       prio=5 ;;
+            WARNING|WARN) prio=4 ;;
+            ERROR)        prio=3 ;;
+            CRITICAL)     prio=2 ;;
+            *)            prio=6 ;;
+        esac
+        while IFS= read -r line; do
+            printf '<%s>[%s] %s\n' "$prio" "$level" "$line" >&2
+        done <<< "$message"
+    elif [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
+        printf '[%(%H:%M:%S)T] [%s] %s\n' -1 "$level" "$message" >&2
+    else
+        # Terminal run without console output: keep the file, else it is silent
+        to_file=true
+    fi
+
+    if [[ "$to_file" == "true" ]]; then
+        log_to_file "$level" "$message"
+    fi
+    return 0
+}
+
+# Standard format (LOG_FORMAT=standard) - kept as entry point, routes to _log_emit
 log_with_fallback() {
     local level="$1"
     shift
-    local message="$*"
-
-    if [[ "$LOG_TO_JOURNAL" == "true" ]]; then
-        log_to_journald_modern "$level" "$message" || \
-        log_to_journald_legacy "$level" "$message" || true
-    fi
-
-    log_to_file "$level" "$message"
-
-    if [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
-        local timestamp
-        timestamp=$(date '+%H:%M:%S')
-        echo "[$timestamp] [$level] $message"
-    fi
+    _log_emit "$level" "$*"
 }
 
 # ============================================================================
@@ -400,13 +386,31 @@ log_json() {
     local json_log
     json_log="{\"timestamp\":\"$timestamp\",\"level\":\"$level\",\"message\":\"$escaped_message\",\"hostname\":\"$hostname\",\"script\":\"${SCRIPT_NAME:-unknown}\",\"env\":\"${SCRIPT_ENV}\",\"pid\":$$${extra_fields}}"
 
-    if [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
-        echo "$json_log"
+    # Same channel rules as _log_emit; the journal gets one entry per JSON
+    # object (json_escape keeps the object on one line)
+    local to_file="${LOG_TO_FILE:-false}"
+    if _log_is_journal; then
+        local prio
+        case "$level" in
+            DEBUG) prio=7 ;; NOTICE) prio=5 ;; WARNING|WARN) prio=4 ;;
+            ERROR) prio=3 ;; CRITICAL) prio=2 ;; *) prio=6 ;;
+        esac
+        printf '<%s>%s\n' "$prio" "${json_log//$'\n'/}" >&2
+    elif [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
+        echo "$json_log" >&2
+    else
+        to_file=true
     fi
 
-    if command -v sfu_append_file &>/dev/null; then
-        sfu_append_file "$json_log" "${LOG_FILE:-${LOG_DIR}/script.json}" 2>/dev/null || true
+    if [[ "$to_file" == "true" ]]; then
+        local json_file="${LOG_FILE:-${LOG_DIR}/script.json}"
+        if command -v sfu_append_file &>/dev/null; then
+            sfu_append_file "$json_log" "$json_file" 2>/dev/null || true
+        else
+            echo "$json_log" >> "$json_file" 2>/dev/null || true
+        fi
     fi
+    return 0
 }
 
 # ============================================================================
@@ -450,15 +454,21 @@ log_structured() {
     case "$LOG_FORMAT" in
         json)   log_json "$level" "$message" $context ;;
         compact)
-            local timestamp
-            timestamp=$(date '+%H:%M:%S')
-            echo "[$timestamp] $level: $message${context:+ $context}"
+            if _log_is_journal; then
+                _log_emit "$level" "$message${context:+ $context}"
+            elif [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
+                printf '[%(%H:%M:%S)T] %s: %s\n' -1 "$level" "$message${context:+ $context}" >&2
+            else
+                # Terminal run without console output: file instead of silence
+                log_to_file "$level" "$message${context:+ $context}"
+            fi
             ;;
         *)      log_with_fallback "$level" "$message${context:+ $context}" ;;
     esac
 }
 
-# Structured logging with journald fields
+# Structured logging: KEY=VALUE fields appended to the message text
+# (query under systemd with: journalctl -u <unit> --grep 'KEY=VALUE')
 log_info_structured() {
     local message="${1-}"
     shift $(( $# > 0 ? 1 : 0 ))
@@ -473,17 +483,7 @@ log_info_structured() {
         ((SCRIPT_METRICS[log_count]++)) || true
     fi
 
-    if [[ "$LOG_TO_JOURNAL" == "true" ]]; then
-        log_to_journald_structured "INFO" "$message" "${fields[@]}"
-    fi
-
-    log_to_file "INFO" "$message [${fields[*]}]"
-
-    if [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
-        local timestamp
-        timestamp=$(date '+%H:%M:%S')
-        echo "[$timestamp] [INFO] $message [${fields[*]}]"
-    fi
+    _log_emit "INFO" "$message [${fields[*]}]"
 }
 
 log_notice_structured() {
@@ -501,17 +501,7 @@ log_notice_structured() {
         ((SCRIPT_METRICS[notice_count]++)) || true
     fi
 
-    if [[ "$LOG_TO_JOURNAL" == "true" ]]; then
-        log_to_journald_structured "NOTICE" "$message" "${fields[@]}"
-    fi
-
-    log_to_file "NOTICE" "$message [${fields[*]}]"
-
-    if [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
-        local timestamp
-        timestamp=$(date '+%H:%M:%S')
-        echo "[$timestamp] [NOTICE] $message [${fields[*]}]"
-    fi
+    _log_emit "NOTICE" "$message [${fields[*]}]"
 }
 
 log_error_structured() {
@@ -525,17 +515,7 @@ log_error_structured() {
         ((SCRIPT_METRICS[error_count]++)) || true
     fi
 
-    if [[ "$LOG_TO_JOURNAL" == "true" ]]; then
-        log_to_journald_structured "ERROR" "$message" "${fields[@]}"
-    fi
-
-    log_to_file "ERROR" "$message [${fields[*]}]"
-
-    if [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
-        local timestamp
-        timestamp=$(date '+%H:%M:%S')
-        echo "[$timestamp] [ERROR] $message [${fields[*]}]" >&2
-    fi
+    _log_emit "ERROR" "$message [${fields[*]}]"
 }
 
 # ============================================================================
@@ -556,6 +536,7 @@ log_performance() {
     perf_msg="$perf_msg | Warnings: ${SCRIPT_METRICS[warning_count]}"
     perf_msg="$perf_msg | Notices: ${SCRIPT_METRICS[notice_count]}"
 
+    # Not on the terminal: journal under systemd, otherwise the file (see _log_emit)
     local old_stdout="${LOG_TO_STDOUT:-true}"
     LOG_TO_STDOUT=false
     log_structured "INFO" "$perf_msg"
@@ -611,7 +592,7 @@ rotate_log() {
 #    log_error()     ERROR=4    Errors, failed operations
 #    log_critical()  CRITICAL=5 Fatal errors, immediate action required
 #
-# 2. STRUCTURED VARIANTS (KEY=VALUE journald fields)
+# 2. STRUCTURED VARIANTS (KEY=VALUE fields appended to the message)
 #    log_info_structured()
 #    log_notice_structured()
 #    log_error_structured()
@@ -640,7 +621,7 @@ log_error()    { log_structured "ERROR"    "$@"; }
 log_critical() { log_structured "CRITICAL" "$@"; }
 
 # Deprecated: log_success() → use log_notice() instead
-# Will be removed in v3.0.0
+# Kept in v3.0.0 (output-channel release); removal deferred to the next major release
 log_success() { log_structured "NOTICE" "$@"; }
 
 # Generic log function
@@ -671,15 +652,17 @@ failure()  { log_error    "✗ $*"; }
 # INITIALIZATION
 # ============================================================================
 
-# Replaces any EXIT trap set BEFORE sourcing; a caller trap set AFTER sourcing
-# replaces this one in turn (call log_performance in your own trap if wanted)
+# Opt-in since v3.0.0: sourcing must not touch the caller's EXIT trap.
+# With LOG_PERFORMANCE=true this replaces any EXIT trap set BEFORE sourcing; a
+# caller trap set AFTER sourcing replaces it in turn (call log_performance in
+# your own trap if you still want the metrics line). The exit status is kept.
 _logging_exit_handler() {
     local ret=$?
     log_performance || true
     exit "$ret"
 }
 
-if [[ "${LOG_PERFORMANCE:-true}" == "true" ]]; then
+if [[ "${LOG_PERFORMANCE:-false}" == "true" ]]; then
     trap '_logging_exit_handler' EXIT
 fi
 
@@ -752,7 +735,7 @@ check_log_rotation() {
 # Limitation: metrics are not tracked there (associative arrays cannot be
 # exported) - child *scripts* should source the library themselves instead
 export -f get_log_level_value log_structured log_json json_escape log_debug log_info log_notice log_warning log_error log_critical time_function check_log_rotation extract_script_version
-export -f log_with_fallback log_to_file log_to_journald_modern log_to_journald_structured log_to_journald_legacy
+export -f log_with_fallback log_to_file _log_is_journal _log_emit
 export -f log_info_structured log_debug_structured log_notice_structured log_warning_structured log_error_structured log_critical_structured
 export -f log info notice warn warning error debug critical success failure log_success
 export -f detect_environment
@@ -760,5 +743,5 @@ export -f detect_environment
 # Export configuration/context consumed by the exported functions (export on
 # readonly variables is legal - it only adds the attribute)
 export CURRENT_LOG_LEVEL LOG_LEVEL_DEBUG LOG_LEVEL_INFO LOG_LEVEL_NOTICE LOG_LEVEL_WARNING LOG_LEVEL_ERROR LOG_LEVEL_CRITICAL
-export LOG_FORMAT LOG_TO_JOURNAL LOG_TO_STDOUT LOG_DIR
+export LOG_FORMAT LOG_TO_STDOUT LOG_TO_FILE LOG_DIR
 export CORRELATION_ID SCRIPT_ENV

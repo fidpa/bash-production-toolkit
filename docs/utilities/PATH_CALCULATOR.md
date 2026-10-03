@@ -1,4 +1,4 @@
-# Path Calculator Library (v1.0.0)
+# Path Calculator Library (v1.0.1)
 
 Utilities for relative path calculation, path validation, and markdown-aware path operations. Useful for documentation tools, link validators, and build systems.
 
@@ -31,6 +31,10 @@ echo "$normalized"  # README.md (anchor to stderr)
 ```bash
 source /path/to/bash-production-toolkit/src/utilities/path-calculator.sh
 ```
+
+Requires GNU coreutils `realpath` (`-m`, `--relative-to`), see [Path Resolution](#path-resolution).
+
+Results are written to stdout, diagnostics always to stderr, so captures like `rel=$(calculate_relative_path ...)` never contain log lines. Called without their required argument, the functions log an error and return 1 (also under `set -u`, no "unbound variable" abort).
 
 ## API Reference
 
@@ -140,10 +144,12 @@ normalize_markdown_path "guide#installation"
 # stdout: guide.md
 # stderr: installation
 
-# Capture both
-path=$(normalize_markdown_path "README#usage" 2>&1)
-# path="README.md installation"
+# Capture path and anchor separately
+path=$(normalize_markdown_path "README#usage" 2>/dev/null)          # README.md
+anchor=$(normalize_markdown_path "README#usage" 2>&1 >/dev/null)    # usage
 ```
+
+With debug output enabled (see [Logging Integration](#logging-integration)) stderr also carries the debug line `Extracted anchor: #usage`.
 
 ### calculate_path_depth
 
@@ -224,24 +230,39 @@ is_docs_path "manual/guide.md" "manual"  # Returns 0 (true)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `VERBOSE` | `false` | Enable debug output |
+| `VERBOSE` | `false` | Enable debug output (`[DEBUG] ...` on stderr) |
+| `LOG_LEVEL` | `INFO` | With `logging.sh`, `DEBUG` also enables debug output (must be set before `logging.sh` is loaded) |
 | `PROJECT_ROOT` | (auto-detected) | Project root directory |
-| `PC_DISABLE_LOGGING` | (unset) | Disable logging.sh integration |
+| `PC_DISABLE_LOGGING` | (unset) | Any non-empty value disables the logging.sh integration |
 
 ### Logging Integration
 
-If `logging.sh` is sourced, the library uses it for logging. Otherwise, fallback functions are provided:
+All diagnostics go through two internal helpers, `pc_log_error` and `pc_log_debug`, which are always defined. Their output always goes to stderr.
+
+On load, the library sources `logging.sh` itself from `../foundation/logging.sh` relative to its own location (the toolkit layout), unless `PC_DISABLE_LOGGING` is set. If `log_error` and `log_debug` are then defined (loaded this way or sourced by the caller before), the helpers delegate to them:
+
+| Mode | Errors | Debug output |
+|------|--------|--------------|
+| With logging.sh | `log_error` (`[HH:MM:SS] [ERROR] ...`) | `VERBOSE=true`: plain `[DEBUG] ...` line; otherwise `log_debug`, shown with `LOG_LEVEL=DEBUG` set before `logging.sh` is loaded |
+| Without logging.sh, or `PC_DISABLE_LOGGING` set | `[ERROR] ...` | `VERBOSE=true`: `[DEBUG] ...` |
 
 ```bash
-# With logging.sh
-source /path/to/logging.sh
+# With logging.sh (loaded automatically in the toolkit layout).
+# logging.sh reads LOG_LEVEL once, when it is loaded.
+export LOG_LEVEL=DEBUG
 source /path/to/path-calculator.sh
-# Uses log_debug, log_error from logging.sh
+calculate_relative_path "/docs/a/x.md" "/docs/b/y.md"
+# stdout: ../b/y.md
+# stderr: [14:02:11] [DEBUG] Calculated: /docs/a/x.md → /docs/b/y.md = ../b/y.md
 
 # Without logging.sh
-source /path/to/path-calculator.sh
-# Uses internal pc_log_debug, pc_log_error
+PC_DISABLE_LOGGING=1 source /path/to/path-calculator.sh
+VERBOSE=true calculate_relative_path "/docs/a/x.md" "/docs/b/y.md"
+# stdout: ../b/y.md
+# stderr: [DEBUG] Calculated: /docs/a/x.md → /docs/b/y.md = ../b/y.md
 ```
+
+With logging.sh, errors also reach its log file when the caller enabled `LOG_TO_FILE=true`.
 
 ## Examples
 
@@ -451,6 +472,8 @@ Uses `realpath -m` for path resolution:
 - `-m`: No-require mode (handles non-existent paths)
 - Resolves symlinks
 - Normalizes `.` and `..`
+
+`calculate_relative_path` also uses `realpath --relative-to`. Both options are GNU coreutils extensions; the BSD `realpath` shipped with macOS does not support them. On macOS install GNU coreutils and put its `realpath` first in `PATH`.
 
 ### Depth Calculation
 

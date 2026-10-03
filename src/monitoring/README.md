@@ -25,16 +25,17 @@ Monitoring libraries provide intelligent alerting for production systems:
 **Key Features**:
 - Slack-compatible JSON webhook delivery via `curl`
 - Severity auto-derived from alert type name (`*_FAILED`→error, `*_RECOVERED`→notice, etc.)
-- Rate limiting (default: 30 min, configurable per alert type)
+- Delivery judged by HTTP status: only `2xx` counts as sent; failures log the status code
+- Rate limiting (default: 30 min, configurable per alert type); a failed delivery does not start the cooldown
 - State persistence via `/var/lib/alerts/`
-- Recovery alerts (optional)
+- Recovery alerts (optional; `send_recovery_alert` needs a marker file the caller creates)
 - Self-signed TLS support via `ALERT_WEBHOOK_CACERT`
 - Performance: ~0.5s per alert (network latency)
 
 **Key Functions**:
 ```bash
 send_alert "ALERT_TYPE" "message"              # Send alert (severity auto-derived)
-send_recovery_alert "type" "id" ["message"]    # Send recovery notification
+send_recovery_alert "type" "id" ["message"]    # Send recovery notification (only if caller-created marker exists)
 clear_rate_limit "alert_type"                  # Reset rate limit for testing
 ```
 
@@ -57,8 +58,8 @@ export RATE_LIMIT_SECONDS=1800                          # Optional (default: 30 
 **Key Features**:
 - Grace period handling (don't alert on transient issues, default: 3 min)
 - Event state machine with JSON state files
-- Recovery threshold detection (only alert recovery if downtime > 5 min)
-- Aggregation window (collect events, send summary)
+- Recovery threshold detection (only alert recovery if downtime >= 5 min)
+- Housekeeping: events quiet longer than 1 h (default) are dropped, so they can alert again
 - JSON state files via `jq`
 - Performance: ~0.02s per tracking call
 
@@ -67,12 +68,14 @@ export RATE_LIMIT_SECONDS=1800                          # Optional (default: 30 
 sa_register_event "type" "id" "message"        # Register event (starts grace period)
 sa_check_pending_alerts                        # Process pending events (call periodically)
 sa_register_recovery "type" "id" ["message"]   # Register recovery
+sa_cleanup_old_events [max_quiet_seconds]      # Drop quiet events (call periodically)
 ```
 
 **Configuration**:
 ```bash
 export SMART_ALERT_GRACE_PERIOD=180            # Seconds before alerting (default: 3 min)
 export SMART_ALERT_RECOVERY_THRESHOLD=300      # Min downtime for recovery alert (default: 5 min)
+export SMART_ALERT_QUIET_PERIOD=3600           # Quiet time before cleanup drops an event (default: 1 h)
 export SMART_ALERT_STATE_DIR="/var/lib/smart-alerts"  # Optional
 ```
 
@@ -106,12 +109,12 @@ fi
 set -uo pipefail
 
 TOOLKIT="/path/to/bash-production-toolkit/src"
+export ALERT_WEBHOOK_URL="https://mattermost.example.com/hooks/TOKEN"
+export SMART_ALERT_GRACE_PERIOD=300  # 5 minute grace period (set before sourcing)
+
 source "${TOOLKIT}/foundation/logging.sh"
 source "${TOOLKIT}/monitoring/alerts.sh"
 source "${TOOLKIT}/monitoring/smart-alerts.sh"
-
-export ALERT_WEBHOOK_URL="https://mattermost.example.com/hooks/TOKEN"
-export SMART_ALERT_GRACE_PERIOD=300  # 5 minute grace period
 
 SERVICE_NAME="my-service"
 
@@ -124,9 +127,14 @@ else
     sa_register_recovery "service_down" "$SERVICE_NAME" "Service $SERVICE_NAME recovered"
 fi
 
-# Call periodically to process grace period expirations
+# Run this script periodically (timer/cron): the state persists between runs,
+# so a later run sends the alert once the grace period has passed
 sa_check_pending_alerts
+sa_cleanup_old_events
 ```
+
+A script that runs only once never reaches the end of the grace period. For one-shot
+jobs, call `send_alert` directly (see [SMART_ALERTS.md](../../docs/monitoring/SMART_ALERTS.md#one-shot-scripts)).
 
 ## Requirements
 

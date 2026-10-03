@@ -24,7 +24,7 @@ Located in `src/foundation/`:
 
 | Library | Purpose | Key Functions |
 |---------|---------|---------------|
-| [logging.sh](../docs/foundation/LOGGING.md) | Structured logging with journald, JSON, file rotation | `log_info()`, `log_error()`, `log_success()` |
+| [logging.sh](../docs/foundation/LOGGING.md) | Structured logging on stderr, journal priorities under systemd, JSON, opt-in log file with rotation | `log_info()`, `log_error()`, `log_notice()` |
 | [simple-logging.sh](../docs/foundation/LOGGING.md#simple-loggingsh) | Lightweight logging for hooks and cross-platform scripts | `log()`, `warn()`, `error()` |
 | [secure-file-utils.sh](../docs/foundation/SECURE_FILE_UTILS.md) | Atomic file operations, path validation | `sfu_write_file()`, `sfu_atomic_copy()` |
 | [error-handling.sh](../docs/foundation/ERROR_HANDLING.md) | Domain-specific error handlers with recovery | `handle_docker_error()`, `handle_network_error()` |
@@ -89,11 +89,11 @@ source "${BASH_TOOLKIT_LIB}/monitoring/alerts.sh"
 
 ## Requirements
 
-- **Bash 4.0+** - All libraries require Bash 4.0 or higher
+- **Bash 4.2+** - Required by `logging.sh` and everything that loads it
 - **Standard Unix utilities** - coreutils (mkdir, chmod, mv, date)
-- **Optional**: `jq` (for JSON features in logging and smart-alerts)
+- **`jq`** - Required by `smart-alerts.sh`; `logging.sh` builds its JSON without it
 - **Optional**: `curl` (for webhook alerts)
-- **Optional**: `systemd-cat`, `logger` (for journald integration)
+- **Optional**: `logger` (journal output of `simple-logging.sh`)
 
 ## See Also
 

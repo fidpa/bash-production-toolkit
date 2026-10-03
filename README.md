@@ -5,7 +5,7 @@
 ![Release](https://img.shields.io/github/v/release/fidpa/bash-production-toolkit)
 ![Maintained](https://img.shields.io/badge/Maintained-yes-brightgreen.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Bash 4.0+](https://img.shields.io/badge/Bash-4.0%2B-blue?logo=gnu-bash)
+![Bash 4.2+](https://img.shields.io/badge/Bash-4.2%2B-blue?logo=gnu-bash)
 ![Libraries](https://img.shields.io/badge/Libraries-10-orange)
 ![Last Commit](https://img.shields.io/github/last-commit/fidpa/bash-production-toolkit)
 
@@ -30,11 +30,15 @@ and its own document under [docs/](docs/).
   rename is what makes that true, so it holds only while temp directory and target
   sit on the same filesystem; across filesystems `mv` copies. It does not sandbox
   the caller either, and when the target directory is not writable it falls back to
-  `sudo mv` - the caller decides whether that is acceptable.
+  `sudo mv` - the caller decides whether that is acceptable. Appends are the
+  exception: when the caller can write the target, `sfu_append_file` appends in
+  place, which keeps mode, owner and inode and loses no concurrent lines, but a
+  crash mid-write can leave a partial last line.
 - **Linux first.** `simple-logging.sh` is written for Linux and macOS, the rest
-  assumes Linux; the journald paths of `logging.sh` and the systemd handlers of
-  `error-handling.sh` have no macOS equivalent. Every library header declares Bash
-  4.0+, so the Bash 3.2 that ships as `/bin/bash` on macOS is not enough anywhere.
+  assumes Linux; the journal detection of `logging.sh` (it reads `/proc`) and the
+  systemd handlers of `error-handling.sh` have no macOS equivalent. `logging.sh`,
+  and with it everything that loads it, needs Bash 4.2+; no library runs on the
+  Bash 3.2 that ships as `/bin/bash` on macOS.
 - **The test suite covers one library.** `retry.sh` has unit tests; the other nine
   are covered only by the smoke test that runs four examples end to end. See
   [Testing](#testing) for what that does and does not prove.
@@ -45,10 +49,10 @@ and its own document under [docs/](docs/).
 
 | Library | What it does |
 |---------|--------------|
-| [logging.sh](docs/foundation/LOGGING.md) | Six log levels along RFC 5424, journald and JSON output, size-based rotation (`LOG_ROTATE_SIZE`, default `10M`) |
+| [logging.sh](docs/foundation/LOGGING.md) | Six log levels along RFC 5424, all output on stderr; under systemd each line reaches the journal with its own priority. JSON output, opt-in log file with size-based rotation (`LOG_ROTATE_SIZE`, default `10M`) |
 | [simple-logging.sh](docs/foundation/LOGGING.md#comparison-loggingsh-vs-simple-loggingsh) | Terminal plus file logging for hooks and short scripts, five levels, no journald |
-| [secure-file-utils.sh](docs/foundation/SECURE_FILE_UTILS.md) | `sfu_write_file`, `sfu_append_file`, `sfu_heredoc` write through a private temp file; `sfu_validate_path` rejects paths outside a given base |
-| [error-handling.sh](docs/foundation/ERROR_HANDLING.md) | `set_error_traps` with stack traces, plus handlers for network, Docker and systemd failures that print the diagnosis commands. Requires `logging.sh` |
+| [secure-file-utils.sh](docs/foundation/SECURE_FILE_UTILS.md) | `sfu_write_file` and `sfu_heredoc` write through a private temp file, `sfu_append_file` appends in place where it can; `sfu_validate_path` rejects paths outside a given base |
+| [error-handling.sh](docs/foundation/ERROR_HANDLING.md) | `set_error_traps` with stack traces, `safe_execute_cmd` and `safe_execute_fn` that run commands without `eval`, plus handlers for network, Docker and systemd failures that print the diagnosis commands. Requires `logging.sh` |
 
 ### Monitoring
 
@@ -83,9 +87,10 @@ log_notice "Configuration saved"
 ```
 
 The third argument to `sfu_write_file` is the file mode; without it the file is
-written `600`. The libraries set no shell options of their own, so `set -uo pipefail`
-in the example above stays yours: they return exit codes and leave the reaction to
-the caller.
+written `600`. The libraries set no shell options of their own and do not change
+the umask, so `set -uo pipefail` in the example above stays yours: they return exit
+codes and leave the reaction to the caller. Log lines go to stderr, so stdout stays
+free for what a function returns.
 
 ## Installation
 
@@ -139,9 +144,10 @@ their defaults; the table below is the subset that changes behaviour most often.
 |----------|---------|-------------|
 | `LOG_LEVEL` | `INFO` | Minimum level: `DEBUG`, `INFO`, `NOTICE`, `WARN`, `ERROR`, `CRITICAL` |
 | `LOG_FORMAT` | `standard` | `standard`, `json` or `compact` |
-| `LOG_TO_JOURNAL` | `false` | Send to journald when running under systemd |
-| `LOG_TO_STDOUT` | `true` | Also write to the terminal |
-| `LOG_DIR` | `/var/log` | Directory for the log file |
+| `LOG_TO_STDOUT` | `true` | Console output on stderr; ignored under systemd, where stderr is the journal |
+| `LOG_TO_FILE` | `false` | Also write the log file (`LOG_FILE`, default `${LOG_DIR}/script.log`) |
+| `LOG_DIR` | `/var/log` | Directory for the log file, used only with `LOG_TO_FILE=true` |
+| `LOG_PERFORMANCE` | `false` | Log a metrics line at exit; installs an EXIT trap, so set it before sourcing |
 | `LOG_ROTATE_SIZE` | `10M` | Size at which the log file is rotated |
 | `LOG_ROTATE_COUNT` | `5` | Rotated files kept |
 | `ALERT_WEBHOOK_URL` | none, required | Slack-compatible webhook endpoint for `alerts.sh` |
@@ -152,7 +158,8 @@ their defaults; the table below is the subset that changes behaviour most often.
 | `STATE_DIR` | `/var/lib/alerts` | Rate-limit state of `alerts.sh` |
 | `SMART_ALERT_GRACE_PERIOD` | `180` | Seconds an event must persist before it alerts |
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Minimum outage length for a recovery message |
-| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Window in which events are aggregated |
+| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Reserved; aggregation is not implemented and the value has no effect |
+| `SMART_ALERT_QUIET_PERIOD` | `3600` | Events not seen for this long are dropped by `sa_cleanup_old_events` |
 | `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State of `smart-alerts.sh` |
 | `RETRY_BASE_DELAY` | `1` | First delay in seconds, doubled per attempt |
 | `RETRY_MAX_DELAY` | `60` | Cap on the delay |
@@ -164,7 +171,7 @@ their defaults; the table below is the subset that changes behaviour most often.
 
 ## Requirements
 
-- Bash 4.0+
+- Bash 4.2+ (`logging.sh` and everything that loads it)
 - Standard Unix utilities (coreutils, plus `df` and `stat` for `backup-safety.sh`)
 - `curl` for `alerts.sh`; without it no webhook is sent
 - `jq` for `smart-alerts.sh`; the library refuses to load without it
@@ -204,7 +211,7 @@ bash tests/run-all.sh
 `run-all.sh` picks up every `test-*.sh` and `smoke-*.sh` in `tests/`. Today those are
 unit tests for `retry.sh` and a smoke test that runs examples 01, 02, 04, 05 and 07
 and fails if one of them exits non-zero. That proves the dependency-free libraries
-load and run; it does not exercise journald, webhooks or the backup and device
+load and run; it does not exercise the journal, webhooks or the backup and device
 checks, which need a host to be true about.
 
 CI (`ci.yml`) runs on every push and pull request against `main`: ShellCheck at

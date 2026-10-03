@@ -2,7 +2,7 @@
 
 ## ⚡ TL;DR
 
-Clone repo → Source libraries → Set ALERT_WEBHOOK_URL → Create state dirs (/var/lib/alerts) → Integrate with systemd. Prerequisites: Bash 4.0+, optional jq/curl.
+Clone repo → Source libraries → Set ALERT_WEBHOOK_URL → Create state dirs (/var/lib/alerts) → Integrate with systemd. Prerequisites: Bash 4.2+, optional jq/curl.
 
 ---
 
@@ -10,11 +10,12 @@ Complete installation and configuration guide for the Bash Production Toolkit.
 
 ## Prerequisites
 
-- **Bash 4.0+** (check with `bash --version`)
+- **Bash 4.2+** (check with `bash --version`)
 - **Standard Unix utilities** (coreutils: `mkdir`, `chmod`, `mv`, `date`)
-- **Optional**: `jq` (for JSON logging and smart-alerts)
+- **`jq`** for `smart-alerts.sh` (required there; `logging.sh` builds JSON without it)
 - **Optional**: `curl` (for webhook alerts)
-- **Optional**: `systemd-cat`, `logger` (for journald integration)
+- **Optional**: `logger` (journal output of `simple-logging.sh`; `logging.sh` needs no
+  helper, under systemd its stderr is the journal)
 
 ## Installation
 
@@ -101,10 +102,11 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 |----------|---------|-------------|
 | `LOG_LEVEL` | `INFO` | Minimum level: DEBUG, INFO, NOTICE, WARNING, ERROR, CRITICAL |
 | `LOG_FORMAT` | `standard` | Output format: standard, json, compact |
-| `LOG_TO_JOURNAL` | `false` | Enable journald integration |
-| `LOG_TO_STDOUT` | `true` | Output to terminal |
-| `LOG_FILE` | - | Custom log file path |
-| `LOG_DIR` | `/var/log` | Log directory |
+| `LOG_TO_STDOUT` | `true` | Console output on stderr; ignored under systemd, where stderr is the journal |
+| `LOG_TO_FILE` | `false` | Also write `LOG_FILE` |
+| `LOG_FILE` | `${LOG_DIR}/script.log` | Log file, used only with `LOG_TO_FILE=true` |
+| `LOG_DIR` | `/var/log` | Log directory, used only with `LOG_TO_FILE=true` |
+| `LOG_PERFORMANCE` | `false` | Log a metrics line at exit; installs an EXIT trap, set it before sourcing |
 | `LOG_ROTATE_SIZE` | `10M` | Rotation threshold |
 | `LOG_ROTATE_COUNT` | `5` | Number of rotated logs to keep |
 
@@ -125,7 +127,8 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 |----------|---------|-------------|
 | `SMART_ALERT_GRACE_PERIOD` | `180` | Seconds before alerting |
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Minimum downtime for recovery alert |
-| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Seconds in which events are aggregated |
+| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Reserved; aggregation is not implemented and the value has no effect |
+| `SMART_ALERT_QUIET_PERIOD` | `3600` | Events not seen for this long are dropped by `sa_cleanup_old_events` |
 | `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State directory |
 | `SMART_ALERT_ENABLED` | `true` | Any other value makes the event functions return without acting |
 
@@ -151,6 +154,14 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 |----------|---------|-------------|
 | `BACKUP_BASE_DIR` | `/opt/backups` | Base directory for `get_backup_path` |
 | `BACKUP_MIN_FREE_GB` | `10` | Free space a backup target must have |
+
+### Path Calculator (path-calculator.sh)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PROJECT_ROOT` | nearest parent with `.git` | Project root for `to_project_relative` |
+| `VERBOSE` | `false` | Debug output on stderr |
+| `PC_DISABLE_LOGGING` | unset | Any value disables the `logging.sh` integration |
 
 All of these are also listed with their defaults in
 [config/toolkit.env.example](../config/toolkit.env.example).
@@ -182,8 +193,9 @@ After=network.target
 
 [Service]
 Type=oneshot
-Environment=LOG_TO_JOURNAL=true
 Environment=LOG_LEVEL=INFO
+# Optional: tag for journalctl -t (default: the process name)
+SyslogIdentifier=my-monitor
 ExecStart=/usr/local/bin/my-monitor.sh
 StateDirectory=alerts
 
@@ -192,6 +204,11 @@ WantedBy=multi-user.target
 ```
 
 Using `StateDirectory=alerts` automatically creates `/var/lib/alerts` with correct permissions.
+
+Under systemd, stderr is connected to the journal. `logging.sh` detects that and
+writes every line with its own priority, so `journalctl -u my-monitor -p warning`
+shows warnings and errors only. No variable is needed for this; `LOG_TO_STDOUT` is
+ignored there, and a log file is written only with `LOG_TO_FILE=true`.
 
 ### Timer for Periodic Checks
 
@@ -216,9 +233,8 @@ Create a reusable configuration file:
 # /etc/bash-toolkit.conf
 TOOLKIT="/usr/local/lib/bash-production-toolkit"
 
-# Logging
+# Logging (under systemd the journal is used automatically)
 LOG_LEVEL=INFO
-LOG_TO_JOURNAL=true
 
 # Alerting (webhook-generic: works with Mattermost, Slack, Discord, etc.)
 ALERT_WEBHOOK_URL="https://your-webhook-endpoint/TOKEN"
@@ -246,6 +262,7 @@ TOOLKIT=/usr/local/lib/bash-production-toolkit
 ALERT_WEBHOOK_URL=https://your-webhook-endpoint/TOKEN
 STATE_DIR=/var/lib/alerts
 
+# logging.sh writes to stderr; the pipe hands it to the journal
 */5 * * * * root /usr/local/bin/my-monitor.sh 2>&1 | logger -t my-monitor
 ```
 

@@ -1,4 +1,4 @@
-# Smart Alerts Library (v2.1.0)
+# Smart Alerts Library (v2.2.0)
 
 Advanced event tracking with grace periods and intelligent recovery detection. Prevents alert fatigue from transient issues.
 Uses `send_alert()` from alerts.sh v2.0.0 (webhook-generic, no Telegram dependency).
@@ -23,9 +23,17 @@ sa_register_event "wan_down" "primary" "Primary WAN is unreachable"
 # In monitoring loop - check if grace period exceeded
 sa_check_pending_alerts
 
+# In the same loop - drop events that went quiet without a recovery
+sa_cleanup_old_events
+
 # When issue resolves
 sa_register_recovery "wan_down" "primary" "Primary WAN restored"
 ```
+
+Call `sa_check_pending_alerts` and `sa_cleanup_old_events` regularly — every loop
+iteration or every run of a timer/cron job. Without the cleanup, an event that was
+alerted but never passed to `sa_register_recovery` stays in its state file forever,
+and every later occurrence of it stays silent.
 
 ## Why Smart Alerts?
 
@@ -69,8 +77,11 @@ source /path/to/bash-production-toolkit/src/monitoring/smart-alerts.sh
 | `SMART_ALERT_ENABLED` | `true` | Enable/disable smart alerts |
 | `SMART_ALERT_GRACE_PERIOD` | `180` | Seconds before first alert (3 min) |
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Min downtime for recovery alert (5 min) |
-| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Event aggregation window (5 min) - reserved for future use |
+| `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Event aggregation window (5 min) - reserved for future use, currently has no effect |
+| `SMART_ALERT_QUIET_PERIOD` | `3600` | Seconds without a new `sa_register_event` after which `sa_cleanup_old_events` drops an event (1 h) |
 | `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State file directory |
+
+All values are read once when the library is sourced; set them before `source`.
 
 ### Configuration Examples
 
@@ -122,12 +133,14 @@ Register an event occurrence.
 
 **Behavior:**
 1. First occurrence: Creates pending event, starts grace period
-2. Repeated: Updates `last_seen` timestamp
-3. Critical event: Sends alert immediately (no grace period)
+2. Repeated: Updates `last_seen` timestamp (no new alert, no new grace period)
+3. Critical event, first occurrence: Sends alert immediately (no grace period) and marks
+   the event as alerted
 
 **Returns:**
-- 0: Grace period active (no alert yet)
-- 1: Critical event (alert sent immediately)
+- 0 in normal operation, for pending, repeated and critical events alike. The return
+  value does not tell whether an alert was sent: a failed delivery of a critical alert
+  is logged by alerts.sh, not returned, and the event is marked as alerted anyway.
 
 **Example:**
 ```bash
@@ -151,7 +164,9 @@ Process pending events and send alerts for exceeded grace periods.
 
 **Behavior:**
 1. Scans pending events
-2. If grace period exceeded: sends alert, marks as "alerted"
+2. If grace period exceeded (measured from `first_seen`): sends the alert via
+   `send_alert "<event_type>_<identifier>" "<message>"`, marks the event as "alerted"
+3. The event is marked as "alerted" even if delivery failed; it is not retried
 
 **Example:**
 ```bash
@@ -159,8 +174,9 @@ Process pending events and send alerts for exceeded grace periods.
 while true; do
     check_services
 
-    # Process any pending alerts
+    # Process any pending alerts, then drop events that went quiet
     sa_check_pending_alerts
+    sa_cleanup_old_events
 
     sleep 30
 done
@@ -182,8 +198,10 @@ Register that an event has recovered.
 | message | No | "Recovered" | Recovery message |
 
 **Behavior:**
-1. If downtime < `SMART_ALERT_RECOVERY_THRESHOLD`: Clear silently
-2. If downtime >= threshold: Send recovery alert
+1. No state file for this event: Nothing happens
+2. Event never alerted, or downtime (since `first_seen`) < `SMART_ALERT_RECOVERY_THRESHOLD`:
+   Clear silently
+3. Event alerted and downtime >= threshold: Send recovery alert, then clear
 
 **Example:**
 ```bash
@@ -192,6 +210,54 @@ if ping -c 1 gateway.local >/dev/null 2>&1; then
 else
     sa_register_event "wan_down" "primary" "Cannot reach gateway"
 fi
+```
+
+### sa_cleanup_old_events
+
+```bash
+sa_cleanup_old_events [max_quiet_seconds]
+```
+
+Drop events that have not been registered for longer than the quiet period.
+
+**Parameters:**
+| Parameter | Required | Default | Description |
+|-----------|----------|---------|-------------|
+| max_quiet_seconds | No | `$SMART_ALERT_QUIET_PERIOD` (3600) | Quiet time after which an event is dropped |
+
+**Call this periodically**, e.g. next to `sa_check_pending_alerts`.
+
+**Behavior:**
+1. Scans all events, pending and alerted
+2. Quiet time is measured from `last_seen` inside the state file (not the file's mtime)
+3. Events quiet for `max_quiet_seconds` or longer are deleted — **without** a recovery
+   message
+4. A state file that cannot be read or has no valid timestamp counts as old and is
+   deleted as well
+5. An event that keeps being registered keeps a fresh `last_seen` and stays; it is not
+   re-alerted
+6. Does nothing when `SMART_ALERT_ENABLED=false`
+
+Why it is needed: an event that was alerted but never passed to `sa_register_recovery`
+(the check that would report the recovery was removed, renamed or never written) would
+otherwise keep its state file forever. Every later occurrence of the same
+`event_type`/`identifier` only refreshes `last_seen` and never alerts again. Once the
+cleanup has dropped it, the next occurrence starts a new grace period and alerts again.
+
+Choose a quiet period well above the interval in which your checks re-register an
+ongoing event; `0` drops every event.
+
+**Returns:**
+- 0: Success (also when nothing was dropped)
+- 1: `max_quiet_seconds` is not a non-negative integer
+
+**Example:**
+```bash
+# Default quiet period (SMART_ALERT_QUIET_PERIOD, 1 hour)
+sa_cleanup_old_events
+
+# Explicit: drop events not seen for 2 hours
+sa_cleanup_old_events 7200
 ```
 
 ## Critical Events
@@ -210,31 +276,63 @@ Certain events bypass the grace period and alert immediately:
 sa_register_event "BOTH_WANS_DOWN" "network" "All WAN connections lost"
 ```
 
+## One-Shot Scripts
+
+The grace period is only evaluated by `sa_check_pending_alerts`, and only once
+`SMART_ALERT_GRACE_PERIOD` has passed since the first registration. A script that runs
+once, calls `sa_register_event` and exits never reaches the end of the grace period:
+the event stays pending and no alert is sent.
+
+- **Recurring checks** (timer, cron, loop): fine — the state files persist between
+  runs, so call `sa_register_event`, `sa_check_pending_alerts` and
+  `sa_cleanup_old_events` on every run; a later run sends the alert.
+- **One-shot scripts** (a backup job, a deploy hook): use a critical event type, which
+  alerts immediately, or call `send_alert` from alerts.sh directly.
+
+```bash
+# One-shot backup job: no later run would ever process a grace period
+if ! restic backup /data; then
+    send_alert "BACKUP_FAILED" "Nightly backup failed"
+fi
+```
+
 ## Event State Machine
 
 ```
-                    register_event()
-                          │
-                          ▼
-                    ┌─────────────┐
-            ┌───────│   PENDING   │◄─────────────────┐
-            │       └─────────────┘                  │
-            │             │                          │
-            │     grace period                  event clears
-            │     exceeded                    before grace
-            │             │                          │
-            │             ▼                          │
-            │       ┌─────────────┐                  │
-            │       │   ALERTED   │──────────────────┤
-            │       └─────────────┘                  │
-            │             │                          │
-            │     register_recovery()                │
-            │             │                          │
-            │             ▼                          │
-            │       ┌─────────────┐                  │
-            └──────►│  RESOLVED   │──────────────────┘
-                    └─────────────┘
+            register_event()                 register_event()
+            (normal type)                    (critical type)
+                  │                                │
+                  ▼                                │
+            ┌─────────────┐                        │
+            │   PENDING   │                        │
+            └─────────────┘                        │
+              │         │                          │
+  register_recovery()   grace period exceeded      │
+  before grace          (check_pending_alerts)     │
+              │         │                          │
+              │         ▼                          │
+              │   ┌─────────────┐                  │
+              │   │   ALERTED   │◄─────────────────┘
+              │   └─────────────┘
+              │         │
+              │   register_recovery()
+              │   (recovery alert if downtime >= threshold)
+              │         │
+              ▼         ▼
+            ┌─────────────────────┐
+            │  DROPPED            │   state file deleted;
+            │                     │   next register_event()
+            │                     │   starts again at PENDING
+            └─────────────────────┘
+                      ▲
+                      │
+        quiet longer than SMART_ALERT_QUIET_PERIOD
+        (cleanup_old_events, from PENDING or ALERTED,
+         no recovery message)
 ```
+
+`DROPPED` is not stored: the state file is simply removed. Only `pending` and
+`alerted` appear in the `status` field.
 
 ## State File Format
 
@@ -261,11 +359,12 @@ Events are stored as JSON:
 #!/bin/bash
 set -uo pipefail
 
-source /path/to/monitoring/alerts.sh
-source /path/to/monitoring/smart-alerts.sh
-
+# Set SMART_ALERT_* before sourcing (read once at source time)
 export SMART_ALERT_GRACE_PERIOD=180
 export SMART_ALERT_RECOVERY_THRESHOLD=300
+
+source /path/to/monitoring/alerts.sh
+source /path/to/monitoring/smart-alerts.sh
 
 sa_init
 
@@ -285,8 +384,9 @@ while true; do
     check_wan "primary" "192.168.1.1"
     check_wan "backup" "10.0.0.1"
 
-    # Process pending alerts
+    # Process pending alerts, drop events that went quiet
     sa_check_pending_alerts
+    sa_cleanup_old_events
 
     sleep 30
 done
@@ -321,6 +421,7 @@ check_services() {
 while true; do
     check_services
     sa_check_pending_alerts
+    sa_cleanup_old_events
     sleep 60
 done
 ```
@@ -331,11 +432,12 @@ done
 #!/bin/bash
 set -uo pipefail
 
-source /path/to/monitoring/alerts.sh
-source /path/to/monitoring/smart-alerts.sh
-
+# Set SMART_ALERT_* before sourcing (read once at source time)
 # Short grace period for disk issues
 export SMART_ALERT_GRACE_PERIOD=60
+
+source /path/to/monitoring/alerts.sh
+source /path/to/monitoring/smart-alerts.sh
 
 sa_init
 
@@ -366,6 +468,7 @@ while true; do
     check_disk "/data" 70 90
 
     sa_check_pending_alerts
+    sa_cleanup_old_events
     sleep 120
 done
 ```
@@ -376,11 +479,12 @@ done
 #!/bin/bash
 set -uo pipefail
 
-source /path/to/monitoring/alerts.sh
-source /path/to/monitoring/smart-alerts.sh
-
+# Set SMART_ALERT_* before sourcing (read once at source time)
 # Containers may restart legitimately - longer grace
 export SMART_ALERT_GRACE_PERIOD=300
+
+source /path/to/monitoring/alerts.sh
+source /path/to/monitoring/smart-alerts.sh
 
 sa_init
 
@@ -398,6 +502,7 @@ while true; do
     done
 
     sa_check_pending_alerts
+    sa_cleanup_old_events
     sleep 30
 done
 ```

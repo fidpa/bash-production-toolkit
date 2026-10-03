@@ -14,36 +14,70 @@ echo "LOG_LEVEL=$LOG_LEVEL"
 # If LOG_LEVEL=ERROR, INFO messages are filtered
 ```
 
-**Solution:** Lower the log level:
+**Solution:** Lower the log level - **before** sourcing `logging.sh` (it is read
+once, at source time; an assignment after `source` has no effect):
 ```bash
 export LOG_LEVEL=DEBUG
+source /path/to/logging.sh
 ```
 
-**Check 2:** Output destination
+**Check 2:** Console output and redirects
 ```bash
 echo "LOG_TO_STDOUT=$LOG_TO_STDOUT"
-echo "LOG_TO_JOURNAL=$LOG_TO_JOURNAL"
 ```
 
-**Solution:** Enable stdout:
+`logging.sh` (v3.0.0+) writes all console output to **stderr**. A run with
+`2>/dev/null` shows nothing, and `./script.sh > out.log` captures no log lines.
+
+**Solution:** Enable console output and capture stderr as well:
 ```bash
-export LOG_TO_STDOUT=true
+export LOG_TO_STDOUT=true          # before sourcing
+./script.sh > out.log 2>&1         # or: ./script.sh 2>&1 | tee out.log
 ```
 
-### Journald Not Working
+**Check 3:** Expecting a log file?
 
-**Symptoms:** `LOG_TO_JOURNAL=true` but no entries in journalctl.
+File logging is opt-in since v3.0.0. Without `LOG_TO_FILE=true`, nothing is
+written to `LOG_FILE` (default `${LOG_DIR}/script.log`) - except in a terminal
+run with `LOG_TO_STDOUT=false`.
 
-**Check:** Is systemd-cat available?
+**Solution:**
 ```bash
-command -v systemd-cat
-command -v logger
+export LOG_TO_FILE=true
+export LOG_FILE="$HOME/logs/myapp.log"
 ```
 
-**Solution:** Install systemd or use file logging:
+### No Entries or Wrong Priorities in the Journal
+
+**Symptoms:** A systemd service logs, but `journalctl -t myapp` shows nothing,
+or `journalctl -p warning` misses warnings.
+
+**Check 1:** Querying by identifier? The journal identifier is the name of the
+process the unit starts (or the unit's `SyslogIdentifier=`), not `SCRIPT_NAME`.
+
+**Solution:** Query by unit, or set an identifier in the unit file:
 ```bash
-export LOG_TO_JOURNAL=false
-export LOG_FILE="/var/log/myapp.log"
+journalctl -u myapp.service -p warning
+# or in the unit: SyslogIdentifier=myapp  ->  journalctl -t myapp
+```
+
+**Check 2:** Is stderr really the journal? Priorities are only written when
+fd 2 of the script is the journal stream (`$JOURNAL_STREAM` matches fd 2). A
+redirect like `ExecStart=/bin/sh -c 'run.sh 2>>/var/log/x'` or
+`StandardError=file:...` switches the library to terminal mode.
+```bash
+systemctl show myapp.service -p StandardOutput -p StandardError
+# expect StandardOutput=journal and StandardError=inherit (or journal)
+```
+
+**Check 3:** Still setting `LOG_TO_JOURNAL=true`? It was removed in v3.0.0
+(one-time warning, then ignored) - nothing else is needed under systemd. The
+`systemd-cat`/`logger` backends are gone as well.
+
+**Check 4:** Searching structured fields? `KEY=VALUE` fields are part of the
+message text, not separate journal fields:
+```bash
+journalctl -u myapp.service --grep 'INTERFACE=eth0'
 ```
 
 ### Log File Permission Denied
@@ -55,6 +89,9 @@ export LOG_FILE="/var/log/myapp.log"
 ls -la /var/log/myapp.log
 ls -la /var/log/
 ```
+
+File writes are best effort: an unwritable `LOG_FILE` fails silently, the
+script keeps running.
 
 **Solutions:**
 
@@ -75,25 +112,25 @@ ls -la /var/log/
 **Symptoms:** A variable assigned via `var=$(some_function)` contains log
 output in addition to the expected value. Downstream commands fail in
 surprising ways — e.g. `sed: unterminated 's' command` when the multi-line
-value is interpolated into a sed expression, or string comparisons that
-mysteriously report a change.
+value is interpolated into a sed expression.
 
-**Cause:** `LOG_TO_STDOUT` defaults to `true`, so `log_*` calls print to
-stdout — and command substitution captures stdout. The bug is latent: it only
-fires when the logging branch inside the captured function actually executes,
-which is often an error path that normal testing never reaches.
+**Cause:** `logging.sh` before v3.0.0 printed console output to stdout, and
+command substitution captures stdout. Since v3.0.0 all `log_*` output goes to
+stderr, so this no longer happens with `logging.sh`.
 
-**Solution:** In functions whose stdout is captured, redirect log calls to
-stderr:
+**If you still see it:**
 
-```bash
-log_warning "falling back to cached value" >&2
-```
+- Check the version: `grep -m1 '^# Version' /path/to/logging.sh` - upgrade to
+  v3.0.0 or later.
+- `simple-logging.sh` still prints `log_info`, `log_success` and `log_debug`
+  to stdout. Redirect those calls (`log_info "..." >&2`) in functions whose
+  output is captured, or use `logging.sh`.
+- Look for plain `echo` diagnostics in the captured function.
 
 Also validate captured values before using them in write operations
 (`[[ "$ip" =~ ^[0-9.]+$ ]] || return 1`) — that stops any stray output from
-reaching config files. See the pitfall section in
-[foundation/LOGGING.md](foundation/LOGGING.md) for a full example.
+reaching config files. See
+[foundation/LOGGING.md](foundation/LOGGING.md#command-substitution-is-safe).
 
 ---
 
@@ -246,14 +283,17 @@ export TMPDIR="/var/tmp"
 
 **Symptoms:** File created but wrong permissions.
 
-**Check:** Permission parameter format
+**Check:** Permission parameter given?
 ```bash
-# Correct: octal without leading zero
-sfu_write_file "data" "/path/file" "644"
+# Without the third argument, sfu_write_file creates the file with mode 600
+sfu_write_file "data" "/path/file"
 
-# Wrong: leading zero
-sfu_write_file "data" "/path/file" "0644"
+# Explicit mode (any chmod mode works: 644, 0644, u=rw,go=r)
+sfu_write_file "data" "/path/file" "644"
 ```
+
+**Check:** Appending? `sfu_append_file` keeps the mode of an existing file and
+creates a new one with 600 - it takes no permission argument.
 
 ---
 
@@ -308,37 +348,60 @@ uname -m
 
 ### Recovery Action Not Executed
 
-**Check:** Recovery action syntax
-```bash
-# Recovery action is passed as string and eval'd
-handle_error 1 "Error" "component" "systemctl restart myservice"
-```
+**Symptoms:** `Recovery action refused: '...' is not a valid function name`
+or `... function '...' is not defined`.
 
-**Check:** Permissions
-```bash
-# May need sudo
-handle_error 1 "Error" "component" "sudo systemctl restart myservice"
-```
+**Cause:** Since error-handling.sh v1.1.0 the recovery action is never
+evaluated as a command string. It must be the name of a defined function.
 
-### Error Trap Not Firing
-
-**Check:** Trap set correctly?
+**Solution:** Wrap the command in a function and pass its name:
 ```bash
-set_error_traps
-set -E  # Required for trap inheritance
-```
-
-**Check:** In function scope?
-```bash
-# Traps may not fire in subshells
-my_function() {
-    false  # Trap fires
+restart_myservice() {
+    sudo systemctl restart myservice   # may need a sudoers rule when non-interactive
 }
-my_function
 
-# Subshell - trap may not fire
-(false)
+handle_error 1 "Error" "component" restart_myservice
 ```
+
+### safe_execute Refuses the Command
+
+**Symptoms:** `safe_execute: command strings are no longer evaluated`,
+return code 2.
+
+**Cause:** `safe_execute` is deprecated since v1.1.0. It forwards a bare
+function name to `safe_execute_fn` and refuses everything else.
+
+**Solution:** Use the explicit wrappers:
+```bash
+# Command as argument array (never re-parsed by the shell)
+safe_execute_cmd "Restart nginx" systemctl restart nginx
+
+# Function, with an optional recovery function
+safe_execute_fn sync_data "Sync data" restore_snapshot
+```
+
+### Error Trap Not Firing (or Firing Too Often)
+
+**Check:** Which trap setup?
+```bash
+# Option 1: ERR trap + errtrace (set -E) in the calling shell -
+# covers function bodies, command substitutions and subshells
+set_error_traps
+
+# Option 2: top-level only, shell options untouched
+trap 'error_trap $LINENO "$BASH_COMMAND"' ERR
+```
+
+`set_error_traps` enables `set -E` itself; a separate `set -E` is not needed.
+Without `-E` (option 2), failures inside functions do not trigger the trap.
+
+**Know the caveats of `set_error_traps`:**
+- Any non-zero status outside a condition triggers a trace, including
+  `((i++))` at `i=0` and expected failures inside retry loops
+- Commands tested by `if`/`while`/`!`/`&&`/`||` never trigger it, with or
+  without `-E`
+- `local x=$(cmd)` masks the failure of `cmd` (the status of `local` wins) -
+  declare and assign separately
 
 ---
 
@@ -365,15 +428,15 @@ echo "${DEVICE_DETECTION_LOADED:-not loaded}"
 ### Verify Dependencies
 
 ```bash
-# Check jq (for smart-alerts, JSON logging)
+# Check jq (for smart-alerts)
 command -v jq && jq --version
 
 # Check curl (for webhook alerts)
 command -v curl && curl --version | head -1
 
-# Check systemd tools
-command -v systemd-cat
-command -v logger
+# logging.sh needs no systemd tools (no systemd-cat/logger): journal
+# detection uses coreutils stat and /proc, so Linux only
+command -v stat
 ```
 
 ### Source Order Issues

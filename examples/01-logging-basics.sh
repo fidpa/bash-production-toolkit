@@ -15,11 +15,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLKIT="${SCRIPT_DIR}/../src"
 
-source "${TOOLKIT}/foundation/logging.sh"
-
-# Configuration
+# Configuration - BEFORE sourcing (LOG_LEVEL is read once, at source time).
+# Log lines go to stderr; stdout stays free for return values.
 export LOG_LEVEL=DEBUG
 export LOG_TO_STDOUT=true
+
+source "${TOOLKIT}/foundation/logging.sh"
 
 echo "=== Logging Basics Demo ==="
 echo ""

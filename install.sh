@@ -34,9 +34,9 @@ success() {
 check_prerequisites() {
     log "Checking prerequisites..."
 
-    # Check Bash version (require 4.0+)
-    if [[ "${BASH_VERSINFO[0]}" -lt 4 ]]; then
-        error "Bash 4.0+ required (found: ${BASH_VERSION})"
+    # Check Bash version (require 4.2+: logging.sh uses declare -g and printf %(...)T)
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2) )); then
+        error "Bash 4.2+ required (found: ${BASH_VERSION})"
         exit 1
     fi
     success "Bash version: ${BASH_VERSION}"

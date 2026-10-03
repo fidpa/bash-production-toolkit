@@ -2,7 +2,7 @@
 
 ## ⚡ TL;DR
 
-10 production-ready Bash libraries: logging.sh (journald/JSON, 6-level), secure-file-utils.sh (atomic writes), alerts.sh (webhook alerts, rate-limited), device-detection.sh (multi-host), retry.sh (exponential backoff). Source what you need, use immediately.
+10 production-ready Bash libraries: logging.sh (journal-aware, JSON, 6-level), secure-file-utils.sh (atomic writes), alerts.sh (webhook alerts, rate-limited), device-detection.sh (multi-host), retry.sh (exponential backoff). Source what you need, use immediately.
 
 ---
 
@@ -43,7 +43,7 @@ source "${TOOLKIT_DIR}/foundation/logging.sh"
 
 | Library | Purpose | Use When |
 |---------|---------|----------|
-| [logging.sh](foundation/LOGGING.md) | Structured logging with journald, JSON, file rotation | Production daemons, systemd services |
+| [logging.sh](foundation/LOGGING.md) | Structured logging on stderr with journal priorities under systemd, JSON, opt-in log file with rotation | Production daemons, systemd services |
 | [simple-logging.sh](foundation/LOGGING.md#simple-loggingsh) | Lightweight logging with emoji | Git hooks, simple scripts, cross-platform |
 | [secure-file-utils.sh](foundation/SECURE_FILE_UTILS.md) | Atomic file operations | Writing config files, state files, metrics |
 | [error-handling.sh](foundation/ERROR_HANDLING.md) | Domain-specific error handlers | Docker, network, systemd error recovery |
@@ -59,7 +59,7 @@ source "${TOOLKIT_DIR}/foundation/logging.sh"
 ### I need to...
 
 **Log messages from a systemd service**
-→ Use [logging.sh](foundation/LOGGING.md) with `LOG_TO_JOURNAL=true`
+→ Use [logging.sh](foundation/LOGGING.md); under systemd it writes to the journal with real priorities, no setting needed
 
 **Write a simple git hook**
 → Use [simple-logging.sh](foundation/LOGGING.md#simple-loggingsh) (lightweight, cross-platform)
@@ -101,32 +101,32 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for:
 ```
 src/
 ├── foundation/           # Core libraries (no external dependencies)
-│   ├── logging.sh        # Structured logging (v2.1.0)
+│   ├── logging.sh        # Structured logging (v3.0.0)
 │   ├── simple-logging.sh # Lightweight logging (v1.2.0)
-│   ├── secure-file-utils.sh  # Atomic file ops (v1.1.0)
-│   └── error-handling.sh # Error handlers (v1.0.1)
+│   ├── secure-file-utils.sh  # Atomic file ops (v1.2.0)
+│   └── error-handling.sh # Error handlers (v1.1.0)
 ├── monitoring/           # Alerting libraries
-│   ├── alerts.sh         # Webhook alerts (v2.0.0)
-│   └── smart-alerts.sh   # Event tracking (v2.1.0)
+│   ├── alerts.sh         # Webhook alerts (v2.1.0)
+│   └── smart-alerts.sh   # Event tracking (v2.2.0)
 └── utilities/            # Helper libraries
     ├── backup-safety.sh      # Backup target validation (v1.1.0)
     ├── device-detection.sh   # Device detection (v1.0.0)
-    ├── path-calculator.sh    # Path utilities (v1.0.0)
+    ├── path-calculator.sh    # Path utilities (v1.0.1)
     └── retry.sh              # Retry & backoff (v1.0.0)
 ```
 
 ## Requirements
 
-- Bash 4.0+ (for associative arrays)
+- Bash 4.2+ (`logging.sh` uses `declare -g` and `printf %(...)T`)
 - Standard Unix utilities: `date`, `mkdir`, `chmod`, `mv`
-- Optional: `jq` (for JSON logging and smart-alerts)
+- `jq` for smart-alerts.sh (it refuses to load without it)
 - Optional: `curl` (for webhook alerts)
-- Optional: `systemd-cat`, `logger` (for journald integration)
+- Optional: `logger` (journal output of `simple-logging.sh`)
 
 ## Compatibility
 
 - Linux (primary target)
-- macOS (simple-logging.sh, path-calculator.sh)
+- macOS (simple-logging.sh; path-calculator.sh needs GNU `realpath` from coreutils)
 - Works with `set -uo pipefail` (explicit error handling)
 
 ## License

@@ -26,10 +26,13 @@ log_info "Testing generic error handler..."
 handle_error 1 "Example error message" "demo-component" || true
 echo ""
 
-# Safe execution wrapper
-log_info "Testing safe_execute..."
-safe_execute "echo 'Hello from safe_execute'" "Print hello message" || true
-safe_execute "false" "Command that fails" "echo 'Recovery action executed'" || true
+# Safe execution wrappers (no eval: argument array or function name)
+log_info "Testing safe_execute_cmd and safe_execute_fn..."
+safe_execute_cmd "Print hello message" echo "Hello from safe_execute_cmd" || true
+
+recover_demo() { echo "Recovery function executed"; }
+failing_step() { return 3; }
+safe_execute_fn failing_step "Function that fails" recover_demo || true
 echo ""
 
 # Error summary

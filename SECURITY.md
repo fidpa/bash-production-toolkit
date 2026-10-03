@@ -22,11 +22,16 @@ If you discover a security vulnerability in Bash Production Toolkit, please repo
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.x.x   | :white_check_mark: |
+| 3.x.x   | :white_check_mark: |
+| 2.x.x   | :x:                |
 | 1.x.x   | :x:                |
 
-The 1.x line ended with v2.0.0, which removed the Telegram delivery path of
-`alerts.sh`; there are no backports to it.
+The 2.x line ended with v3.0.0, which reworked the output channels of
+`logging.sh`; there are no backports to it. That includes the fix in
+`error-handling.sh` v1.1.0, which stopped evaluating caller-supplied command
+strings (CWE-95): on 2.x, `handle_error` and `safe_execute` still pass their
+strings to `eval`. The 1.x line ended with v2.0.0, which removed the Telegram
+delivery path of `alerts.sh`.
 
 ## Security Best Practices
 
