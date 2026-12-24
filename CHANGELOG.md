@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-24: Alerts that arrive, safer file writes, and libraries that leave the calling script alone
+
+This is the first published release of the 4.x line. `v4.0.0` is tagged, but no release was
+published for it, because ShellCheck 0.12 rejected a line in one test file. The libraries
+are identical. **If you come from 3.x, this is a major release:** read the 4.0.0 notes
+below, including the upgrade notes.
+
+### Fixed
+
+- **`tests/test-secure-file-utils.sh` passes ShellCheck 0.12** (SC2218).
+
 ## [4.0.0] - 2026-12-24: Alerts that arrive, safer file writes, and libraries that leave the calling script alone
 
 Alerts got lost, a file write could be hijacked by another local user, and sourcing a
@@ -858,7 +869,8 @@ documentation and a linting pipeline.
 - A CI pipeline running ShellCheck over the libraries
   (`.github/workflows/lint.yml`).
 
-[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.1...HEAD
+[4.0.1]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.9...v3.0.0
 [2.4.9]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.8...v2.4.9

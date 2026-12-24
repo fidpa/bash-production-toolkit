@@ -162,7 +162,7 @@ _sfu_temp_dir_is_ours
 assert_rc 1 "$?" "a symlink of that name is not trusted"
 touch -d '2 hours ago' "${planted}/${SCRIPT_NAME}.old"
 sfu_cleanup_wd_protection
-assert_eq "${planted}/${SCRIPT_NAME}.old" "$(find "$planted" -type f)" "cleanup deletes nothing behind it"
+assert_eq "${planted}/${SCRIPT_NAME}.old" "$(command find "$planted" -type f)" "cleanup deletes nothing behind it"
 rm "$SECURE_TEMP_DIR"
 
 mkdir -m 777 "$SECURE_TEMP_DIR"
