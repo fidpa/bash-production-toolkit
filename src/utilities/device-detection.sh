@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Device Detection Library
-# Version: 1.0.0
+# Version: 2.0.0
 #
 # Purpose:
 #   Automatic device identification for multi-device environments.
@@ -30,6 +30,16 @@
 #   DEVICE_OVERRIDE    - Force specific device (for testing)
 #
 # Changelog:
+#   v2.0.0 (2026-12-24): No eval on arguments - BREAKING
+#     - SECURITY (CWE-95): on_device() and not_on_device() pass their arguments on
+#       unchanged. They were joined to one string and evaluated, so spaces split
+#       file names and values ran as shell code. A command given as one string
+#       ("cmd1 && cmd2") no longer works; pass a function instead
+#     - FIX: register_device() takes effect; detect_device() ignored it
+#     - FIX: api01 or pipeline no longer count as a Raspberry Pi. "pi" has to be
+#       a word of the hostname, or the hardware has to confirm it
+#     - FIX: Errors of yq in the device config are shown
+#     - FIX: 'unset _DETECTED_DEVICE' works under set -u
 #   v1.0.0 (2026-01-01): Initial public release
 
 # ============================================================================
@@ -60,14 +70,15 @@ _DETECTED_ARCH=""
 #
 # Detection priority:
 #   1. DEVICE_OVERRIDE environment variable
-#   2. Config file mapping (if yq available)
-#   3. Hostname-based detection
-#   4. IP-based detection
-#   5. Default: "unknown"
+#   2. Mappings from register_device()
+#   3. Config file mapping (if yq available)
+#   4. Hostname-based detection
+#   5. IP-based detection
+#   6. Default: "unknown"
 #
 detect_device() {
     # Return cached result
-    if [[ -n "$_DETECTED_DEVICE" ]]; then
+    if [[ -n "${_DETECTED_DEVICE:-}" ]]; then
         echo "$_DETECTED_DEVICE"
         return 0
     fi
@@ -79,13 +90,24 @@ detect_device() {
         return 0
     fi
 
-    # Priority 2: Config file (if yq available)
+    # Priority 2: Mappings from register_device()
+    local custom_device
+    if custom_device=$(_check_custom_devices); then
+        _DETECTED_DEVICE="$custom_device"
+        echo "$_DETECTED_DEVICE"
+        return 0
+    fi
+
+    # Priority 3: Config file (if yq available)
     if command -v yq &>/dev/null && [[ -f "${DEVICE_CONFIG_FILE}" ]]; then
         local hostname_short
         hostname_short=$(hostname -s 2>/dev/null)
 
         local config_device
-        config_device=$(yq -r ".devices[] | select(.hostname == \"$hostname_short\") | .id" "${DEVICE_CONFIG_FILE}" 2>/dev/null)
+        if ! config_device=$(yq -r ".devices[] | select(.hostname == \"$hostname_short\") | .id" "${DEVICE_CONFIG_FILE}"); then
+            echo "WARNING: device-detection.sh: cannot read ${DEVICE_CONFIG_FILE}, detecting by hostname" >&2
+            config_device=""
+        fi
 
         if [[ -n "$config_device" ]] && [[ "$config_device" != "null" ]]; then
             _DETECTED_DEVICE="$config_device"
@@ -94,10 +116,15 @@ detect_device() {
         fi
     fi
 
-    # Priority 3: Hostname-based
+    # Priority 4: Hostname-based
     local hostname
     hostname=$(hostname -s 2>/dev/null || hostname 2>/dev/null)
 
+    # Set if the hostname names a Raspberry Pi, for the pattern below
+    local pi_hostname=""
+    ! _is_pi_hostname "$hostname" || pi_hostname="$hostname"
+
+    _DETECTED_DEVICE=""
     case "$hostname" in
         *router*|*gateway*)
             _DETECTED_DEVICE="router"
@@ -105,7 +132,7 @@ detect_device() {
         *nas*|*storage*|*server*)
             _DETECTED_DEVICE="server"
             ;;
-        *pi*|*raspberry*)
+        *raspberry*|"${pi_hostname:-raspberry}")
             _DETECTED_DEVICE="raspberry-pi"
             ;;
         *laptop*|*notebook*|*dell*|*thinkpad*)
@@ -115,18 +142,30 @@ detect_device() {
             _DETECTED_DEVICE="desktop"
             ;;
         *)
-            # Priority 4: IP-based fallback
+            # Priority 5: IP-based fallback
             _detect_by_ip
             ;;
     esac
 
-    # Priority 5: Default
+    # Priority 6: Default
     if [[ -z "$_DETECTED_DEVICE" ]]; then
         _DETECTED_DEVICE="unknown"
     fi
 
     echo "$_DETECTED_DEVICE"
     return 0
+}
+
+# Does the hostname stand for a Raspberry Pi?
+#
+# Yes for pi, rpi or raspi as a word (pi4, my-pi, pi-hole). A name that only
+# contains the letters (homepi, api01) counts if the hardware is a Raspberry Pi.
+_DEVICE_MODEL_FILE="/proc/device-tree/model"
+
+_is_pi_hostname() {
+    local pi_word='(^|[^[:alpha:]])(r|ras)?pi([^[:alpha:]]|$)'
+    [[ "$1" =~ $pi_word ]] && return 0
+    [[ "$1" == *pi* ]] && grep -qa "Raspberry Pi" "$_DEVICE_MODEL_FILE" 2>/dev/null
 }
 
 _detect_by_ip() {
@@ -163,7 +202,7 @@ _detect_by_ip() {
 # Returns: Architecture string (arm64, x86_64, armv7l, etc.)
 #
 get_device_architecture() {
-    if [[ -n "$_DETECTED_ARCH" ]]; then
+    if [[ -n "${_DETECTED_ARCH:-}" ]]; then
         echo "$_DETECTED_ARCH"
         return 0
     fi
@@ -258,22 +297,32 @@ get_device_info() {
 # Example:
 #   register_device "myserver" "production-server"
 #
+# If several patterns match the hostname, the one registered first wins.
+#
 declare -gA _CUSTOM_DEVICES=()
+# Registration order, which an associative array does not keep
+declare -ga _CUSTOM_DEVICE_PATTERNS=()
 
 register_device() {
     local pattern="$1"
     local device_id="$2"
 
+    [[ -n "${_CUSTOM_DEVICES[$pattern]+set}" ]] || _CUSTOM_DEVICE_PATTERNS+=("$pattern")
     _CUSTOM_DEVICES["$pattern"]="$device_id"
+    # A device detected before this call may be a different one now
+    _DETECTED_DEVICE=""
 }
 
 # Check custom device mappings
 #
 _check_custom_devices() {
-    local hostname
+    [[ ${#_CUSTOM_DEVICE_PATTERNS[@]} -gt 0 ]] || return 1
+
+    local hostname pattern
     hostname=$(hostname -s 2>/dev/null)
 
-    for pattern in "${!_CUSTOM_DEVICES[@]}"; do
+    for pattern in "${_CUSTOM_DEVICE_PATTERNS[@]}"; do
+        # shellcheck disable=SC2053  # The pattern is meant to match as a glob
         if [[ "$hostname" == $pattern ]]; then
             echo "${_CUSTOM_DEVICES[$pattern]}"
             return 0
@@ -289,18 +338,20 @@ _check_custom_devices() {
 
 # Run command only on specific device
 #
-# Usage: on_device "device_id" "command" [args...]
+# Usage: on_device "device_id" command [args...]
+#
+# Security (CWE-95): the arguments are passed on as they are and never re-parsed
+# by the shell. For pipes, && or assignments, pass the name of a function.
 #
 on_device() {
     local target_device="$1"
     shift
-    local command="$*"
 
     local current_device
     current_device=$(detect_device)
 
     if [[ "$current_device" == "$target_device" ]]; then
-        eval "$command"
+        "$@"
         return $?
     else
         return 0  # Silently skip
@@ -309,18 +360,17 @@ on_device() {
 
 # Run command on all devices except specified
 #
-# Usage: not_on_device "device_id" "command" [args...]
+# Usage: not_on_device "device_id" command [args...]   (arguments as in on_device)
 #
 not_on_device() {
     local excluded_device="$1"
     shift
-    local command="$*"
 
     local current_device
     current_device=$(detect_device)
 
     if [[ "$current_device" != "$excluded_device" ]]; then
-        eval "$command"
+        "$@"
         return $?
     else
         return 0
@@ -332,7 +382,7 @@ not_on_device() {
 # ============================================================================
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    echo "Device Detection Library v1.0.0"
+    echo "Device Detection Library v2.0.0"
     echo ""
     echo "Current device information:"
     get_device_info all

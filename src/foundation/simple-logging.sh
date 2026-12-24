@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Simple Logging Library
-# Version: 1.2.0
+# Version: 1.2.1
 #
 # Purpose:
 #   Lightweight logging for hooks and automated tasks with file + terminal output.
@@ -44,6 +44,8 @@
 # For systemd services, use logging.sh instead (journald integration).
 #
 # Changelog:
+#   v1.2.1 (2026-12-24): In the log file every line of a multi-line message has
+#     its own timestamp and level; SCRIPT_NAME stays writable for the script
 #   v1.2.0 (2026-07-15): Robustness fixes (ported from server repo review)
 #     - FIX: No more set -uo pipefail at file scope (a sourced library must not
 #       change the caller's shell options)
@@ -95,7 +97,7 @@ fi
 
 # Script name: use existing value if set, otherwise derive from $0
 if [[ -z "${SCRIPT_NAME:-}" ]]; then
-    readonly SCRIPT_NAME="$(basename "$0" .sh)"
+    SCRIPT_NAME="$(basename "$0" .sh)"
 fi
 
 # Log tag and level
@@ -156,6 +158,15 @@ should_log() {
 # LOGGING FUNCTIONS
 # ============================================================================
 
+# Append a message to the log file, with timestamp and level on every line:
+# otherwise text after a line break could pass for an entry of its own
+_slog_append() {
+    local prefix newline=$'\n'
+    prefix="$(date '+%Y-%m-%d %H:%M:%S') [$1] "
+    local lines=$prefix${2//"$newline"/"$newline$prefix"}
+    sfu_append_line "${LOG_FILE}" "$lines"
+}
+
 log_info() {
     should_log "INFO" || return 0
 
@@ -164,7 +175,7 @@ log_info() {
 
     echo "ℹ️  ${message}"
 
-    sfu_append_line "${LOG_FILE}" "$(date '+%Y-%m-%d %H:%M:%S') [INFO] ${message}" || {
+    _slog_append "INFO" "${message}" || {
         echo "Warning: Failed to write to log file" >&2
         return 0
     }
@@ -181,7 +192,7 @@ log_success() {
 
     echo "✅ ${message}"
 
-    sfu_append_line "${LOG_FILE}" "$(date '+%Y-%m-%d %H:%M:%S') [SUCCESS] ${message}" || {
+    _slog_append "SUCCESS" "${message}" || {
         echo "Warning: Failed to write to log file" >&2
         return 0
     }
@@ -198,7 +209,7 @@ log_error() {
 
     echo "❌ ${message}" >&2
 
-    sfu_append_line "${LOG_FILE}" "$(date '+%Y-%m-%d %H:%M:%S') [ERROR] ${message}" || {
+    _slog_append "ERROR" "${message}" || {
         echo "Warning: Failed to write to log file" >&2
         return 0
     }
@@ -215,7 +226,7 @@ log_warning() {
 
     echo "⚠️  ${message}" >&2
 
-    sfu_append_line "${LOG_FILE}" "$(date '+%Y-%m-%d %H:%M:%S') [WARNING] ${message}" || {
+    _slog_append "WARNING" "${message}" || {
         echo "Warning: Failed to write to log file" >&2
         return 0
     }
@@ -232,7 +243,7 @@ log_debug() {
 
     echo "🔍 [DEBUG] ${message}"
 
-    sfu_append_line "${LOG_FILE}" "$(date '+%Y-%m-%d %H:%M:%S') [DEBUG] ${message}" || {
+    _slog_append "DEBUG" "${message}" || {
         echo "Warning: Failed to write to log file" >&2
         return 0
     }

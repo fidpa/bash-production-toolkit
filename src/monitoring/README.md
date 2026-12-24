@@ -27,7 +27,7 @@ Monitoring libraries provide intelligent alerting for production systems:
 - Severity auto-derived from alert type name (`*_FAILED`→error, `*_RECOVERED`→notice, etc.)
 - Delivery judged by HTTP status: only `2xx` counts as sent; failures log the status code
 - Rate limiting (default: 30 min, configurable per alert type); a failed delivery does not start the cooldown
-- State persistence via `/var/lib/alerts/`
+- State persistence in `STATE_DIR` (default `/var/lib/alerts/`, under systemd the unit's `StateDirectory=`)
 - Recovery alerts (optional; `send_recovery_alert` needs a marker file the caller creates)
 - Self-signed TLS support via `ALERT_WEBHOOK_CACERT`
 - Performance: ~0.5s per alert (network latency)
@@ -142,7 +142,7 @@ jobs, call `send_alert` directly (see [SMART_ALERTS.md](../../docs/monitoring/SM
 - **curl** - Required for webhook alerts (alerts.sh)
 - **jq** - Required for JSON state files (smart-alerts.sh)
 - **Standard Unix utilities** - coreutils (date, mkdir, mv)
-- **State directories**: `/var/lib/alerts/`, `/var/lib/smart-alerts/` (created automatically)
+- **State directories**: `/var/lib/alerts/`, `/var/lib/smart-alerts/`, or the unit's `StateDirectory=` under systemd (created automatically)
 
 ## Best Practices
 

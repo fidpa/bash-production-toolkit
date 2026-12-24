@@ -1,8 +1,8 @@
 # Logging Libraries
 
 This document covers two logging libraries:
-- **logging.sh** (v3.0.0) - Full-featured structured logging (6-level, RFC 5424 aligned)
-- **simple-logging.sh** (v1.2.0) - Lightweight logging for simple scripts
+- **logging.sh** (v3.1.0) - Full-featured structured logging (6-level, RFC 5424 aligned)
+- **simple-logging.sh** (v1.2.1) - Lightweight logging for simple scripts
 
 ## Quick Decision Guide
 
@@ -17,7 +17,7 @@ This document covers two logging libraries:
 
 ---
 
-# logging.sh (v3.0.0)
+# logging.sh (v3.1.0)
 
 Full-featured structured logging with journal-aware output (correct priorities when run as a
 systemd service), JSON output, opt-in file logging with rotation, and performance metrics.
@@ -79,9 +79,12 @@ Every `log_*` function (including `log_json`, the `*_structured` variants and
   `SyslogIdentifier=` - not `SCRIPT_NAME`. Query by unit (`journalctl -u my-service`), or set
   `SyslogIdentifier=my-service` in the unit to make `journalctl -t my-service` work.
 - **File format:** `[YYYY-MM-DD HH:MM:SS] [LEVEL] message` in `LOG_FILE`
-  (default `${LOG_DIR}/script.log`). JSON lines go to `LOG_FILE`, default
-  `${LOG_DIR}/script.json`. File writes are best effort: an unwritable path (e.g. `/var/log`
-  for a non-root user) fails silently, so point `LOG_FILE` at a writable location.
+  (default `${LOG_DIR}/script.log`). A multi-line message has this prefix on every line, so
+  text after a line break cannot pass for an entry of its own. JSON lines go to `LOG_FILE`,
+  default `${LOG_DIR}/script.json`. A missing directory is created.
+- **Unwritable file:** a warning on stderr names the file once, and the script goes on. Lines
+  that are not on the console (`LOG_TO_STDOUT=false`) go to stderr instead. `sudo` is never
+  used. For a file in `/var/log` that a normal user writes, create it once and change its owner.
 
 Console formats per `LOG_FORMAT` (terminal mode):
 
@@ -150,7 +153,7 @@ service started, task completed, configuration loaded, failover successful.
 ```bash
 log_success "message" [context...]
 ```
-Deprecated alias for `log_notice()`. Still available in v3.0.0; removal is deferred to the next
+Deprecated alias for `log_notice()`. Still available; removal is deferred to a later
 major release. Use `log_notice()` in new code.
 
 ### Structured Logging Functions
@@ -175,7 +178,7 @@ log_info_structured "Failover completed" \
 Similar functions: `log_notice_structured`, `log_error_structured` (same bracketed format;
 `log_error_structured` is never filtered), and `log_warning_structured`,
 `log_debug_structured`, `log_critical_structured` (fields appended without brackets, like the
-context arguments of `log_info`).
+context arguments of `log_info`). With `LOG_FORMAT=json` all of them write JSON objects.
 
 ### JSON Logging
 
@@ -190,6 +193,9 @@ stderr in a terminal, the journal under systemd, the file (`LOG_FILE`, default
 
 Called directly, `log_json` is not filtered by `LOG_LEVEL`. With `LOG_FORMAT=json`, all
 `log_*` functions use it and are filtered as usual.
+
+Each argument is one field, and its value may contain spaces: `"reason=No space left"`. Pass
+several fields as several arguments. An argument without `=` does not appear in the JSON.
 
 **Example:**
 ```bash
@@ -210,26 +216,40 @@ For backward compatibility:
 - `success()` - Alias for log_notice with ✓ prefix (was log_info in v1.x)
 - `failure()` - Wrapper with ✗ prefix
 
+A function of one of these names that your script defined **before** sourcing is kept and not
+exported. An `error()` that ends the script goes on ending it. The `log_*` functions are always
+defined when you source `logging.sh` yourself.
+
+`retry.sh`, `alerts.sh`, `smart-alerts.sh` and `path-calculator.sh` load `logging.sh` on their
+own. If your script already has one of `log_debug`, `log_info`, `log_warning` or `log_error`
+(your own, or those of `simple-logging.sh`), they do not load it and log through your functions.
+
 ### Utility Functions
 
 #### rotate_log
 ```bash
 rotate_log "/path/to/logfile.log"
 ```
-Manually trigger log rotation with gzip compression.
+Manually trigger log rotation with gzip compression. The file becomes
+`logfile.log.YYYYMMDD-HHMMSS.gz`. Only files of this name pattern in the same directory count
+towards `LOG_ROTATE_COUNT` and are deleted; rotations made by logrotate are not touched.
 
 #### check_log_rotation
 ```bash
 check_log_rotation ["/path/to/logfile.log"]
 ```
 Rotate the file (default: `LOG_FILE`, else `${LOG_DIR}/script.log`) once it exceeds
-`LOG_ROTATE_SIZE`. Rotation is never automatic - call this yourself.
+`LOG_ROTATE_SIZE`. Rotation is never automatic - call this yourself, in a long-running script
+for example once per loop.
+
+`LOG_ROTATE_SIZE` is a number of bytes or a number with `K`, `M` or `G` (`10M`, `10m`, `10MB` and
+`10MiB` are the same). Any other value is logged as an error, and the file is not rotated.
 
 #### json_escape
 ```bash
 escaped=$(json_escape "string with \"quotes\"")
 ```
-Escape a string for safe JSON embedding.
+Escape a string for safe JSON embedding, control characters included.
 
 #### get_log_level_value
 ```bash
@@ -249,7 +269,7 @@ Convert level string to numeric value for comparison.
 | `LOG_TO_FILE` | `false` | Also write `LOG_FILE` (opt-in). A terminal run with `LOG_TO_STDOUT=false` writes the file regardless |
 | `LOG_FILE` | `${LOG_DIR}/script.log` | Log file path, used only with `LOG_TO_FILE=true` or `LOG_TO_STDOUT=false` (`log_json` defaults to `${LOG_DIR}/script.json`) |
 | `LOG_DIR` | `/var/log` | Log directory |
-| `LOG_ROTATE_SIZE` | `10M` | Rotation trigger size for `check_log_rotation` |
+| `LOG_ROTATE_SIZE` | `10M` | Size from which `check_log_rotation` rotates: bytes, or with `K`, `M`, `G` |
 | `LOG_ROTATE_COUNT` | `5` | Number of rotated logs to keep |
 | `LOG_PERFORMANCE` | `false` | Log a metrics line at exit (sets an EXIT trap). Must be set **before** sourcing |
 | `APP_ENV` | (auto-detected) | Override environment: prod, dev, test |
@@ -415,7 +435,7 @@ v3.0.0 reworks the output channels. Check each point that applies to your script
 | `journalctl -t <SCRIPT_NAME>` | Identifier was `SCRIPT_NAME` | Identifier is the process name or `SyslogIdentifier=` | Use `journalctl -u <unit>`, or set `SyslogIdentifier=` in the unit |
 | Duplicate journal entries (stdout plus `LOG_TO_JOURNAL`) under systemd | Two entries per line, stdout ones at priority info | One entry per line with the correct priority | Nothing |
 | Metrics line at exit | On by default (`LOG_PERFORMANCE=true`), EXIT trap set by sourcing | Off by default; no EXIT trap unless enabled | Set `LOG_PERFORMANCE=true` **before** sourcing if you want it |
-| `log_success` | Deprecated, announced for removal in v3.0.0 | Still available; removal deferred to the next major release | Switch to `log_notice` |
+| `log_success` | Deprecated, announced for removal in v3.0.0 | Still available; removal deferred to a later major release | Switch to `log_notice` |
 | Bash 4.0/4.1 | Supported | Bash 4.2+ required | Upgrade Bash |
 
 `simple-logging.sh` is unchanged: its `log_info`, `log_success` and `log_debug` still print to
@@ -423,7 +443,7 @@ stdout.
 
 ---
 
-# simple-logging.sh (v1.2.0)
+# simple-logging.sh (v1.2.1)
 
 Lightweight logging library for git hooks, simple scripts, and cross-platform use.
 
@@ -432,7 +452,7 @@ Lightweight logging library for git hooks, simple scripts, and cross-platform us
 ```bash
 #!/bin/bash
 
-SCRIPT_NAME="my-hook"  # MUST be set BEFORE sourcing (no readonly!)
+SCRIPT_NAME="my-hook"  # set before sourcing
 source /path/to/foundation/simple-logging.sh
 
 log_info "Hook started"
@@ -447,7 +467,8 @@ SCRIPT_NAME="my-script"
 source /path/to/bash-production-toolkit/src/foundation/simple-logging.sh
 ```
 
-**Critical:** Do NOT use `readonly SCRIPT_NAME` before sourcing - the library modifies this variable.
+`SCRIPT_NAME` is used at source time for the default log file and the syslog tag. Later changes have
+no effect on them.
 
 ## API Reference
 

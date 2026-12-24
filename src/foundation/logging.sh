@@ -4,7 +4,33 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Advanced Logging Library
-# Version: 3.0.0 (Updated: 03.10.2026)
+# Version: 3.1.0 (Updated: 24.12.2026)
+# Changelog v3.1.0 (24.12.2026): Leaves the script's functions and files alone
+#   - FIX: A device or pipe as LOG_FILE (/dev/null) is written to directly instead
+#     of being replaced by a file
+#   - FIX: log, info, notice, warn, warning, error, debug, critical, success and
+#     failure are only defined if the script has no function of that name. An
+#     error() that ends the script used to be replaced by one that does not
+#   - FIX: Loaded by another toolkit library, this file does nothing if the
+#     script (or simple-logging.sh) already provides log_* functions
+#   - FIX: rotate_log deletes only files it rotated itself, and only next to the
+#     log. It also removed other files named NAME.*, in subdirectories as well
+#   - FIX: JSON fields keep values with spaces ("reason=No space left" became
+#     "No"). One argument is one field now
+#   - FIX: A log directory that cannot be created no longer ends a set -e caller
+#   - CHANGED: A log file is never written with sudo. An unwritable one used to
+#     start sudo for every line
+#   - FIX: A log file that cannot be written is reported once, and with
+#     LOG_TO_STDOUT=false the lines go to stderr instead of being lost
+#   - FIX: In the log file every line of a multi-line message has its own
+#     timestamp and level, so message text cannot pass for a separate entry
+#   - FIX: LOG_FORMAT=compact writes the file with LOG_TO_FILE=true
+#   - FIX: LOG_FORMAT=json creates the directory of the log file, escapes all
+#     control characters, and applies to log_info_structured,
+#     log_notice_structured and log_error_structured
+#   - FIX: LOG_ROTATE_SIZE accepts 10m, 10MB and 10MiB as well; other values are
+#     reported. They turned rotation off without a log entry
+#   - FIX: SCRIPT_PATH and SCRIPT_NAME stay writable for the script
 # Changelog v3.0.0 (03.10.2026): Output channels reworked (ported from server repo) - BREAKING
 #   - BREAKING: Console output of all log_* functions (incl. log_json, the
 #     *_structured variants and LOG_FORMAT=compact) goes to stderr; stdout stays
@@ -95,7 +121,7 @@
 #   LOG_FILE         - Log file used by LOG_TO_FILE=true (default: ${LOG_DIR}/script.log)
 #   LOG_PERFORMANCE  - Log a metrics line at EXIT (default: false, sets an EXIT trap)
 #   LOG_DIR          - Log directory (default: /var/log)
-#   LOG_ROTATE_SIZE  - Rotation size (default: 10M)
+#   LOG_ROTATE_SIZE  - Rotation size in bytes or with K, M, G (default: 10M)
 #   LOG_ROTATE_COUNT - Keep N rotated logs (default: 5)
 #
 # Output channels:
@@ -107,6 +133,21 @@
 # Include guard
 if [[ "${_LOGGING_LOADED:-}" == "true" ]]; then
     return 0
+fi
+
+# Loaded by another toolkit library, not by the script itself: if the script
+# (or simple-logging.sh) already provides log functions, leave them alone. The
+# loading library then logs through them. Functions inherited from a parent
+# shell that sourced this file do not count, they call log_structured.
+if [[ "${_LOGGING_AS_DEPENDENCY:-}" == "true" ]]; then
+    for _logging_name in log_debug log_info log_warning log_error; do
+        if declare -F "$_logging_name" >/dev/null &&
+            [[ "$(declare -f "$_logging_name")" != *log_structured* ]]; then
+            unset _logging_name
+            return 0
+        fi
+    done
+    unset _logging_name
 fi
 readonly _LOGGING_LOADED="true"
 
@@ -243,7 +284,6 @@ fi
 # Auto-detect script info
 if [[ -z "${SCRIPT_PATH:-}" ]]; then
     SCRIPT_PATH="${BASH_SOURCE[1]:-${0}}"
-    readonly SCRIPT_PATH
 fi
 
 if [[ -z "${SCRIPT_NAME:-}" ]]; then
@@ -264,6 +304,16 @@ json_escape() {
     str="${str//$'\t'/\\t}"
     str="${str//$'\b'/\\b}"
     str="${str//$'\f'/\\f}"
+    # The other control characters, like the ESC of a color code
+    if [[ "$str" == *[[:cntrl:]]* ]]; then
+        local code char escaped
+        for code in {1..31}; do
+            printf -v char '\\%03o' "$code"
+            printf -v char "$char"
+            printf -v escaped '\\u%04x' "$code"
+            str=${str//"$char"/"$escaped"}
+        done
+    fi
     printf '%s' "$str"
 }
 
@@ -271,23 +321,65 @@ json_escape() {
 # FILE LOGGING
 # ============================================================================
 
-log_to_file() {
-    local level="$1"
-    local message="$2"
-    local log_file="${LOG_FILE:-${LOG_DIR}/script.log}"
+# Append finished lines to a log file
+# Usage: _log_append LINES FILE
+#
+# Always returns 0: logging must not end a set -e caller. If the file cannot be
+# written, a warning on stderr says so once, and lines that are not on the
+# console already (LOG_TO_STDOUT=false) follow it there.
+_log_append() {
+    local lines="$1"
+    local log_file="$2"
 
     local log_dir
     log_dir=$(dirname "$log_file")
-    [[ ! -d "$log_dir" ]] && mkdir -p "$log_dir" 2>/dev/null
+    [[ -d "$log_dir" ]] || mkdir -p "$log_dir" 2>/dev/null || true
 
-    local timestamp
-    timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-
-    if command -v sfu_append_file &>/dev/null; then
-        sfu_append_file "[$timestamp] [$level] $message" "$log_file" 2>/dev/null || true
-    else
-        echo "[$timestamp] [$level] $message" >> "$log_file" 2>/dev/null || true
+    if ! command -v sfu_append_file &>/dev/null; then
+        if { printf '%s\n' "$lines" >> "$log_file"; } 2>/dev/null; then
+            _LOG_UNWRITABLE=""
+            return 0
+        fi
+    # A device or pipe (/dev/null) is written to directly: sfu_append_file
+    # would put a regular file in its place
+    elif [[ -c "$log_file" || -p "$log_file" ]]; then
+        if printf '%s\n' "$lines" >> "$log_file"; then
+            _LOG_UNWRITABLE=""
+            return 0
+        fi
+    # sfu_append_file would use sudo in all other cases
+    elif [[ -w "$log_dir" && ( ! -e "$log_file" || -f "$log_file" ) ]] ||
+        [[ -f "$log_file" && -w "$log_file" && ! -L "$log_file" ]]; then
+        if sfu_append_file "$lines" "$log_file" 2>/dev/null; then
+            _LOG_UNWRITABLE=""
+            return 0
+        fi
     fi
+
+    local prefix=""
+    ! _log_is_journal || prefix="<4>"
+    if [[ "${_LOG_UNWRITABLE:-}" != "$log_file" ]]; then
+        _LOG_UNWRITABLE="$log_file"
+        echo "${prefix}WARNING: logging.sh: cannot write to log file $log_file" >&2
+    fi
+    if [[ -z "$prefix" && "${LOG_TO_STDOUT:-true}" != "true" ]]; then
+        printf '%s\n' "$lines" >&2
+    fi
+    return 0
+}
+
+log_to_file() {
+    local level="$1"
+    local message="$2"
+
+    local prefix
+    prefix="[$(date '+%Y-%m-%d %H:%M:%S')] [$level] "
+
+    # A prefix on every line, as in the journal: otherwise text after a line
+    # break could pass for an entry of its own
+    local newline=$'\n'
+    local lines=$prefix${message//"$newline"/"$newline$prefix"}
+    _log_append "$lines" "${LOG_FILE:-${LOG_DIR}/script.log}"
 }
 
 # ============================================================================
@@ -374,11 +466,7 @@ log_json() {
     local extra_fields=""
     while [[ $# -gt 0 ]]; do
         if [[ "$1" == *"="* ]]; then
-            local key="${1%%=*}"
-            local value="${1#*=}"
-            local escaped_value
-            escaped_value=$(json_escape "$value")
-            extra_fields="${extra_fields},\"${key}\":\"${escaped_value}\""
+            extra_fields="${extra_fields},\"$(json_escape "${1%%=*}")\":\"$(json_escape "${1#*=}")\""
         fi
         shift
     done
@@ -403,12 +491,7 @@ log_json() {
     fi
 
     if [[ "$to_file" == "true" ]]; then
-        local json_file="${LOG_FILE:-${LOG_DIR}/script.json}"
-        if command -v sfu_append_file &>/dev/null; then
-            sfu_append_file "$json_log" "$json_file" 2>/dev/null || true
-        else
-            echo "$json_log" >> "$json_file" 2>/dev/null || true
-        fi
+        _log_append "$json_log" "${LOG_FILE:-${LOG_DIR}/script.json}"
     fi
     return 0
 }
@@ -442,22 +525,23 @@ log_structured() {
         esac
     fi
 
-    local context=""
-    while [[ $# -gt 0 ]]; do
-        context="${context:+$context }$1"
-        shift
+    local context="" field
+    for field in "$@"; do
+        context="${context:+$context }$field"
     done
 
-    # context is intentionally word-split here (space-separated KEY=VALUE pairs);
-    # ${context:+ $context} avoids a trailing space when no fields were given
-    # shellcheck disable=SC2086
+    # ${context:+ $context} avoids a trailing space when no fields were given.
+    # log_json gets the arguments themselves: a value may contain spaces
     case "$LOG_FORMAT" in
-        json)   log_json "$level" "$message" $context ;;
+        json)   log_json "$level" "$message" "$@" ;;
         compact)
             if _log_is_journal; then
                 _log_emit "$level" "$message${context:+ $context}"
             elif [[ "${LOG_TO_STDOUT:-true}" == "true" ]]; then
                 printf '[%(%H:%M:%S)T] %s: %s\n' -1 "$level" "$message${context:+ $context}" >&2
+                if [[ "${LOG_TO_FILE:-false}" == "true" ]]; then
+                    log_to_file "$level" "$message${context:+ $context}"
+                fi
             else
                 # Terminal run without console output: file instead of silence
                 log_to_file "$level" "$message${context:+ $context}"
@@ -469,10 +553,21 @@ log_structured() {
 
 # Structured logging: KEY=VALUE fields appended to the message text
 # (query under systemd with: journalctl -u <unit> --grep 'KEY=VALUE')
+_log_emit_structured() {
+    local level="$1"
+    local message="$2"
+    shift 2
+
+    if [[ "${LOG_FORMAT:-}" == "json" ]]; then
+        log_json "$level" "$message" "$@"
+    else
+        _log_emit "$level" "$message [$*]"
+    fi
+}
+
 log_info_structured() {
     local message="${1-}"
     shift $(( $# > 0 ? 1 : 0 ))
-    local fields=("$@")
 
     if [[ $LOG_LEVEL_INFO -lt $CURRENT_LOG_LEVEL ]]; then
         return 0
@@ -483,13 +578,12 @@ log_info_structured() {
         ((SCRIPT_METRICS[log_count]++)) || true
     fi
 
-    _log_emit "INFO" "$message [${fields[*]}]"
+    _log_emit_structured "INFO" "$message" "$@"
 }
 
 log_notice_structured() {
     local message="${1-}"
     shift $(( $# > 0 ? 1 : 0 ))
-    local fields=("$@")
 
     if [[ $LOG_LEVEL_NOTICE -lt $CURRENT_LOG_LEVEL ]]; then
         return 0
@@ -501,13 +595,12 @@ log_notice_structured() {
         ((SCRIPT_METRICS[notice_count]++)) || true
     fi
 
-    _log_emit "NOTICE" "$message [${fields[*]}]"
+    _log_emit_structured "NOTICE" "$message" "$@"
 }
 
 log_error_structured() {
     local message="${1-}"
     shift $(( $# > 0 ? 1 : 0 ))
-    local fields=("$@")
 
     # Metrics skipped in child shells - associative arrays are not exportable
     if [[ "${_LOGGING_LOADED:-}" == "true" ]]; then
@@ -515,7 +608,7 @@ log_error_structured() {
         ((SCRIPT_METRICS[error_count]++)) || true
     fi
 
-    _log_emit "ERROR" "$message [${fields[*]}]"
+    _log_emit_structured "ERROR" "$message" "$@"
 }
 
 # ============================================================================
@@ -563,17 +656,19 @@ rotate_log() {
         gzip "$rotated_file" 2>/dev/null && rotated_file="${rotated_file}.gz"
     fi
 
-    # Remove old logs
-    local log_dir log_base count=0
+    # Remove old logs: only files next to the log that carry the timestamp this
+    # function appends. Within one directory, name order is age order.
+    local log_dir log_base old_log count=0
     log_dir=$(dirname "$log_file")
     log_base=$(basename "$log_file")
 
     while IFS= read -r -d '' old_log; do
+        [[ "${old_log##*/}" == "$log_base".[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]?(.gz) ]] || continue
         ((count++)) || true
         if [[ $count -gt $LOG_ROTATE_COUNT ]]; then
             rm -f "$old_log" 2>/dev/null || true
         fi
-    done < <(find "$log_dir" -name "${log_base}.*" -type f -print0 2>/dev/null | sort -rz)
+    done < <(find "$log_dir" -maxdepth 1 -type f -print0 2>/dev/null | sort -rz)
 }
 
 # ============================================================================
@@ -621,11 +716,19 @@ log_error()    { log_structured "ERROR"    "$@"; }
 log_critical() { log_structured "CRITICAL" "$@"; }
 
 # Deprecated: log_success() → use log_notice() instead
-# Kept in v3.0.0 (output-channel release); removal deferred to the next major release
+# Kept in v3.0.0 (output-channel release); removal deferred to a later major release
 log_success() { log_structured "NOTICE" "$@"; }
 
+# The short names below are common in scripts: a function the caller defined
+# before sourcing keeps its meaning (an error() that exits must go on exiting)
+_LOGGING_SHORT_NAMES=()
+for _logging_name in log info notice warn warning error debug critical success failure; do
+    declare -F "$_logging_name" >/dev/null || _LOGGING_SHORT_NAMES+=("$_logging_name")
+done
+unset _logging_name
+
 # Generic log function
-log() {
+declare -F log >/dev/null || log() {
     if [[ $# -eq 0 ]]; then
         return 0
     fi
@@ -638,15 +741,15 @@ log() {
 }
 
 # Aliases
-info()     { log_info     "$@"; }
-notice()   { log_notice   "$@"; }
-warn()     { log_warning     "$@"; }
-warning()  { log_warning     "$@"; }
-error()    { log_error    "$@"; }
-debug()    { log_debug    "$@"; }
-critical() { log_critical "$@"; }
-success()  { log_notice   "✓ $*"; }
-failure()  { log_error    "✗ $*"; }
+declare -F info >/dev/null     || info()     { log_info     "$@"; }
+declare -F notice >/dev/null   || notice()   { log_notice   "$@"; }
+declare -F warn >/dev/null     || warn()     { log_warning  "$@"; }
+declare -F warning >/dev/null  || warning()  { log_warning  "$@"; }
+declare -F error >/dev/null    || error()    { log_error    "$@"; }
+declare -F debug >/dev/null    || debug()    { log_debug    "$@"; }
+declare -F critical >/dev/null || critical() { log_critical "$@"; }
+declare -F success >/dev/null  || success()  { log_notice   "✓ $*"; }
+declare -F failure >/dev/null  || failure()  { log_error    "✗ $*"; }
 
 # ============================================================================
 # INITIALIZATION
@@ -713,17 +816,20 @@ check_log_rotation() {
         return 0
     fi
 
+    # Convert human-readable size to bytes
+    if [[ ! "${LOG_ROTATE_SIZE^^}" =~ ^([0-9]+)(([KMG])I?)?B?$ ]]; then
+        log_error "LOG_ROTATE_SIZE='$LOG_ROTATE_SIZE' is not a size like 500K, 10M or 1G: $log_file is not rotated"
+        return 0
+    fi
+    local max_size_bytes=$(( 10#${BASH_REMATCH[1]} ))
+    case "${BASH_REMATCH[3]}" in
+        K) max_size_bytes=$(( max_size_bytes * 1024 )) ;;
+        M) max_size_bytes=$(( max_size_bytes * 1024 * 1024 )) ;;
+        G) max_size_bytes=$(( max_size_bytes * 1024 * 1024 * 1024 )) ;;
+    esac
+
     local size
     size=$(stat -c%s "$log_file" 2>/dev/null || echo 0)
-    local max_size_bytes
-
-    # Convert human-readable size to bytes
-    case "${LOG_ROTATE_SIZE: -1}" in
-        K) max_size_bytes=$(( ${LOG_ROTATE_SIZE%K} * 1024 )) ;;
-        M) max_size_bytes=$(( ${LOG_ROTATE_SIZE%M} * 1024 * 1024 )) ;;
-        G) max_size_bytes=$(( ${LOG_ROTATE_SIZE%G} * 1024 * 1024 * 1024 )) ;;
-        *) max_size_bytes=$LOG_ROTATE_SIZE ;;
-    esac
 
     if [[ $size -gt $max_size_bytes ]]; then
         rotate_log "$log_file"
@@ -735,9 +841,12 @@ check_log_rotation() {
 # Limitation: metrics are not tracked there (associative arrays cannot be
 # exported) - child *scripts* should source the library themselves instead
 export -f get_log_level_value log_structured log_json json_escape log_debug log_info log_notice log_warning log_error log_critical time_function check_log_rotation extract_script_version
-export -f log_with_fallback log_to_file _log_is_journal _log_emit
+export -f log_with_fallback log_to_file _log_append _log_is_journal _log_emit _log_emit_structured
 export -f log_info_structured log_debug_structured log_notice_structured log_warning_structured log_error_structured log_critical_structured
-export -f log info notice warn warning error debug critical success failure log_success
+export -f log_success
+# Not the caller's own functions of these names
+[[ ${#_LOGGING_SHORT_NAMES[@]} -eq 0 ]] || export -f "${_LOGGING_SHORT_NAMES[@]}"
+unset _LOGGING_SHORT_NAMES
 export -f detect_environment
 
 # Export configuration/context consumed by the exported functions (export on

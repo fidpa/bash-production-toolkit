@@ -2,7 +2,7 @@
 # =============================================================================
 # backup-safety.sh - Backup Target Validation Library
 # =============================================================================
-# Version: 1.1.0
+# Version: 2.0.0
 # License: MIT
 # Repository: https://github.com/fidpa/bash-production-toolkit
 #
@@ -22,6 +22,16 @@
 #   - Configurable backup base directory
 #
 # Changelog:
+#   v2.0.0 (24.12.2026): Targets on the root partition are refused - BREAKING
+#     - BREAKING: check_backup_target returns 1 for a target on the root
+#       partition and creates no directory there. It only printed a warning.
+#       BACKUP_ALLOW_ROOT=true restores that
+#     - FIX: Without verbose, passed checks no longer end a set -e caller
+#     - FIX: is_on_root_partition no longer loops forever on a relative path
+#       that does not exist
+#     - FIX: A drive mounted deeper than the first level (/mnt/nas/backup) is
+#       accepted
+#     - FIX: pre_backup_checks without a minimum works under set -u
 #   v1.1.0 (02.01.2026): Robustness improvements
 #     - is_on_root_partition: Probe parent path if target doesn't exist
 #     - check_mountpoint: command -v guard + /proc/self/mounts fallback
@@ -36,6 +46,8 @@
 # Configuration (Environment Variables):
 #   BACKUP_BASE_DIR     - Default backup directory (default: /opt/backups)
 #   BACKUP_MIN_FREE_GB  - Minimum free space in GB (default: 10)
+#   BACKUP_ALLOW_ROOT   - "true" accepts targets on the root partition with a
+#                         warning (default: false, refuse; read on every call)
 #
 # Dependencies:
 #   - Bash 4.0+
@@ -72,6 +84,20 @@ _bs_extract_base_mount() {
     [[ -z "$first_component" ]] && return 1
 
     printf '/mnt/%s' "$first_component"
+}
+
+# Print the mountpoint a path under /mnt lies on: the path itself or the nearest
+# mounted parent, so that nested mounts like /mnt/nas/backup count
+_bs_find_mount() {
+    local probe="$1"
+    while [[ "$probe" == /mnt/?* ]]; do
+        if check_mountpoint "$probe"; then
+            printf '%s' "$probe"
+            return 0
+        fi
+        probe="${probe%/*}"
+    done
+    return 1
 }
 
 # Get disk space info in one df call (efficiency)
@@ -122,8 +148,8 @@ check_mountpoint() {
 #
 # Performs comprehensive checks before allowing backup writes:
 # 1. Mountpoint validation (for /mnt/* paths)
-# 2. Directory accessibility (create if needed)
-# 3. Root partition detection (warning)
+# 2. Root partition detection (refuses, unless BACKUP_ALLOW_ROOT=true)
+# 3. Directory accessibility (create if needed)
 # 4. Write permissions
 # 5. Disk space (with large device plausibility check)
 #
@@ -156,14 +182,15 @@ check_backup_target() {
     # Validate min_free_gb is numeric
     [[ "$min_free_gb" =~ ^[0-9]+$ ]] || { _bs_err "min_free_gb must be numeric, got: $min_free_gb"; return 1; }
 
-    # Helper for verbose output
-    _log() { [[ "$verbose" == "true" ]] && _bs_info "$@"; }
+    # Helper for verbose output. Returns 0 when silent: a trailing && list would
+    # return 1 and end a set -e caller
+    _log() { [[ "$verbose" != "true" ]] || _bs_info "$@"; }
 
     [[ "$verbose" == "true" ]] && _bs_info "=== Pre-Backup Safety Checks ==="
 
     # Check 1: Mountpoint validation for /mnt/* paths
     if [[ "$target_path" == /mnt/* ]]; then
-        local base_mount
+        local base_mount mounted_at
         base_mount=$(_bs_extract_base_mount "$target_path")
 
         _log "Check 1/4: Mountpoint validation ($base_mount)..."
@@ -173,19 +200,33 @@ check_backup_target() {
             return 1
         fi
 
-        if ! check_mountpoint "$base_mount"; then
-            _bs_err "CRITICAL: $base_mount is NOT mounted!"
+        if ! mounted_at=$(_bs_find_mount "$target_path"); then
+            _bs_err "CRITICAL: $base_mount is NOT mounted, and nothing below it on the way to the target!"
             _bs_err "Writing to $target_path would fill root partition!"
             _bs_err "Check: lsblk | grep sd"
             return 1
         fi
-        _log "  ✓ Mounted"
+        _log "  ✓ Mounted at $mounted_at"
     else
         _log "Check 1/4: Mountpoint (skipped - not /mnt/* path)"
     fi
 
-    # Check 2: Directory exists or can be created (BEFORE root check!)
-    _log "Check 2/4: Directory accessibility..."
+    # Check 2: Root partition detection (before mkdir: a refused target must not
+    # leave a directory behind, is_on_root_partition probes the nearest parent)
+    _log "Check 2/4: Root partition detection..."
+    if is_on_root_partition "$target_path"; then
+        if [[ "${BACKUP_ALLOW_ROOT:-false}" != "true" ]]; then
+            _bs_err "$target_path is on the root partition, refusing"
+            _bs_err "Mount a separate volume, or set BACKUP_ALLOW_ROOT=true if this is intended"
+            return 1
+        fi
+        _bs_warn "$target_path is on root partition (allowed by BACKUP_ALLOW_ROOT)"
+    else
+        _log "  ✓ Not on root partition"
+    fi
+
+    # Check 3: Directory exists or can be created
+    _log "Check 3/4: Directory accessibility..."
     if [[ ! -d "$target_path" ]]; then
         if ! mkdir -p "$target_path" 2>/dev/null; then
             _bs_err "Cannot create directory $target_path"
@@ -197,15 +238,6 @@ check_backup_target() {
         return 1
     fi
     _log "  ✓ Accessible and writable"
-
-    # Check 3: Root partition detection (AFTER mkdir, so path exists)
-    _log "Check 3/4: Root partition detection..."
-    if is_on_root_partition "$target_path"; then
-        _bs_warn "$target_path is on root partition"
-        [[ "$verbose" == "true" ]] && _bs_info "  ⚠ WARNING: On root partition"
-    else
-        _log "  ✓ Not on root partition"
-    fi
 
     # Check 4: Disk space (single df call for efficiency)
     _log "Check 4/4: Disk space (minimum ${min_free_gb}GB)..."
@@ -246,7 +278,7 @@ check_backup_target() {
 #   pre_backup_checks "/mnt/backup/data" 50 || exit 1
 #
 pre_backup_checks() {
-    check_backup_target "$1" "$2" "true"
+    check_backup_target "${1:-}" "${2:-}" "true"
 }
 
 # =============================================================================
@@ -272,6 +304,8 @@ is_on_root_partition() {
     # If target doesn't exist, find nearest existing parent
     local probe="$path"
     while [[ ! -e "$probe" && "$probe" != "/" ]]; do
+        # A relative path ends at the current directory, not at /
+        [[ "$probe" == */* ]] || { probe="."; break; }
         probe="${probe%/*}"
         [[ -z "$probe" ]] && probe="/"
     done

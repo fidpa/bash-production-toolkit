@@ -82,7 +82,7 @@ journalctl -u myapp.service --grep 'INTERFACE=eth0'
 
 ### Log File Permission Denied
 
-**Symptoms:** Error writing to log file.
+**Symptoms:** `WARNING: logging.sh: cannot write to log file ...` on stderr.
 
 **Check:**
 ```bash
@@ -90,8 +90,8 @@ ls -la /var/log/myapp.log
 ls -la /var/log/
 ```
 
-File writes are best effort: an unwritable `LOG_FILE` fails silently, the
-script keeps running.
+The script keeps running, and the warning appears once. `logging.sh` never uses `sudo` for a
+log file.
 
 **Solutions:**
 
@@ -173,7 +173,8 @@ export ALERT_WEBHOOK_CACERT="/usr/local/share/ca-certificates/my-ca.crt"
 
 **Symptoms:** Alert blocked when it shouldn't be.
 
-**Check:** State file timestamp
+**Check:** State file timestamp (in `STATE_DIR`; under systemd the default is the unit's
+`StateDirectory=`)
 ```bash
 cat /var/lib/alerts/.last_alert_YOUR_ALERT_TYPE
 # Shows Unix timestamp of last alert
@@ -192,12 +193,17 @@ cat /var/lib/alerts/.last_alert_YOUR_ALERT_TYPE
    export RATE_LIMIT_SECONDS=300  # 5 minutes
    ```
 
-3. Use different alert type:
+3. Several instances share one alert type? Give each its own cooldown (fifth argument):
    ```bash
-   send_alert "DISK_WARNING_V2" "..."
+   send_alert "SERVICE_DOWN" "nginx is down" "" "" "SERVICE_DOWN_nginx"
    ```
 
+After the call, `ALERT_OUTCOME` is `suppressed` if the cooldown held the alert back.
+
 ### State Directory Permission Denied
+
+**Symptoms:** `rate limiting is off` from alerts.sh, or `Smart alerts cannot record events`
+from smart-alerts.sh. The same applies to `SMART_ALERT_STATE_DIR`.
 
 **Check:**
 ```bash
@@ -268,15 +274,15 @@ export SMART_ALERT_RECOVERY_THRESHOLD=60  # 1 minute
 ls -la $(dirname /path/to/file)
 ```
 
-**Check:** Temp directory accessible?
-```bash
-echo "$TMPDIR"
-ls -la "${TMPDIR:-/tmp}"
-```
+If it is, the temp file is created there. The write then fails when the disk is full or
+the target is a directory; the old content stays.
 
-**Solution:** Set explicit temp dir:
+If it is not, the write needs `sudo`. The error message names the step that failed; see
+[Writing with sudo](foundation/SECURE_FILE_UTILS.md#writing-with-sudo) for the sudoers rules.
+Only in this case the temp file goes to `$TMPDIR` (default `/tmp`):
+
 ```bash
-export TMPDIR="/var/tmp"
+ls -la "${TMPDIR:-/tmp}"
 ```
 
 ### Permission Not Applied

@@ -4,14 +4,14 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Secure File Utilities Library
-# Version: 1.2.0
+# Version: 2.0.0
 #
 # Purpose:
 #   Prevent Bash variable-substitution security vulnerabilities through
 #   atomic file operations with secure temp file handling.
 #
 # Features:
-#   - Atomic file writes (mktemp + chmod + mv)
+#   - Atomic file writes (temp file next to the target + chmod + mv)
 #   - In-place appends (O_APPEND), copy-and-replace only where the caller
 #     cannot write the target itself
 #   - Race-condition prevention
@@ -41,6 +41,29 @@
 #   set -u clean). All functions return exit codes - caller handles errors.
 #
 # Changelog:
+#   v2.0.0 (2026-12-24): Safe temp files, owner kept with sudo - BREAKING
+#   - SECURITY (CWE-379): The temp directory has a predictable name in /tmp and
+#     was used without checking its owner. Another local user could create it
+#     first and replace the content of a file, also one written by root
+#   - FIX: The temp file is created next to the target, so replacing it is
+#     atomic wherever that directory is writable. mv copied between filesystems, and a full
+#     disk destroyed the old content
+#   - BREAKING: Where the directory is not writable, sudo keeps the owner of an
+#     existing target (needs a sudoers rule for chown besides mv), and its mode
+#     unless one is given. If that fails, the target stays untouched
+#   - FIX: An own file in a directory that is not writable goes through sudo as
+#     documented instead of always failing
+#   - FIX: The unused variable PID is gone. It was read-only, so PID=$! failed
+#     in the script and kill "$PID" hit the script itself
+#   - FIX: A directory as target is refused; the content ended up in it under a
+#     random name, and the call reported success
+#   - FIX: SCRIPT_NAME and SCRIPT_DIR stay writable for the script
+#   - FIX: sfu_cleanup_wd_protection no longer deletes the temp files of a
+#     second instance of the same script, whose write then failed
+#   - FIX: STATE_DIRECTORY with several entries (separated by colons) works
+#   - FIX: sfu_validate_path accepts paths below the base /. It refused every
+#     path there, and / was the default; a missing base is an error of its own now
+#   - Errors name the line of the calling script, not one of this library
 #   v1.2.0 (2026-10-03): sfu_append_file appends in place (O_APPEND) when the
 #     caller can write the target, instead of copying the whole file to a temp
 #     file and moving it back on every call. Write cost per call no longer
@@ -85,21 +108,26 @@ fi
 readonly _SECURE_FILE_UTILS_LOADED=1
 
 # NOTE: No file-scope umask - it would apply to the whole calling process and
-# its children. mktemp creates files 600 anyway, sfu_write_file chmods
-# explicitly, and directory/file creation below scopes umask 077 to a subshell.
+# its children. Directory and file creation below scopes umask 077 to a
+# subshell, and sfu_write_file chmods explicitly.
 
-# Global configuration - StateDirectory-aware
+# Temp directory for targets in a directory the caller cannot write (sudo mv).
+# All other writes put their temp file next to the target.
 # Priority: STATE_DIRECTORY (systemd) > TMPDIR (user) > /tmp (fallback)
-readonly SECURE_TEMP_DIR="${STATE_DIRECTORY:-${TMPDIR:-/tmp}}/bash-toolkit-secure-${USER:-$(whoami)}"
+# systemd separates several StateDirectory= entries with colons: use the first
+_SFU_TEMP_PARENT="${STATE_DIRECTORY:-}"
+_SFU_TEMP_PARENT="${_SFU_TEMP_PARENT%%:*}"
+readonly SECURE_TEMP_DIR="${_SFU_TEMP_PARENT:-${TMPDIR:-/tmp}}/bash-toolkit-secure-${USER:-$(whoami)}"
 
-# Only set SCRIPT_NAME if not already defined
+# For the logging libraries, which put it in JSON entries and file names. Not
+# readonly: the name is common in scripts
 if [[ -z "${SCRIPT_NAME:-}" ]]; then
-    readonly SCRIPT_NAME="${0##*/}"
+    SCRIPT_NAME="${0##*/}"
 fi
 
-# PID for potential future use in temp file naming
-# shellcheck disable=SC2034
-readonly PID="$$"
+# Temp file of the write in progress, so that sfu_cleanup_wd_protection can
+# remove it when a signal ends the script before the mv
+_SFU_ACTIVE_TEMP=""
 
 # ============================================================================
 # INTERNAL HELPERS
@@ -109,44 +137,101 @@ readonly PID="$$"
 _sfu_error() {
     local msg="$1"
 
-    # Get caller information (1 frame up from this function)
-    # shellcheck disable=SC2207
-    local caller_info
-    caller_info=( $(caller 1) )
-    local line="${caller_info[0]:-unknown}"
-    local func="${caller_info[1]:-main}"
-    local file="${caller_info[2]:-unknown}"
+    # First frame outside this file: the line of the script that called in
+    local line="unknown" func="main" file="unknown" frame i=0
+    while frame=$(caller "$i"); do
+        read -r line func file <<< "$frame"
+        [[ "$file" == "${BASH_SOURCE[0]}" ]] || break
+        i=$((i + 1))
+    done
 
     file="${file##*/}"
     echo "ERROR [$file:$func:$line]: $msg" >&2
 }
 
-# Ensure secure temp directory exists
-_sfu_init_temp() {
-    if [[ -n "${STATE_DIRECTORY:-}" ]]; then
-        # StateDirectory mode: systemd created parent
-        if [[ ! -d "$STATE_DIRECTORY" ]]; then
-            _sfu_error "StateDirectory parent not found: $STATE_DIRECTORY"
-            return 1
-        fi
+# Is SECURE_TEMP_DIR a real directory that belongs to the caller?
+#
+# Its name is predictable, so in /tmp another user can create it first (or a
+# symlink of that name) and swap the files in it before they are moved to the
+# target. One lstat answers type and owner together: separate -L and -O tests
+# could be raced. find instead of stat, because stat's options differ on macOS.
+_sfu_temp_dir_is_ours() {
+    [[ -n "$(find "$SECURE_TEMP_DIR" -prune -type d -user "$EUID" 2>/dev/null)" ]]
+}
 
-        # umask in a subshell: the directory is never visible with loose
-        # permissions, and the caller's umask stays untouched
-        if [[ ! -d "$SECURE_TEMP_DIR" ]]; then
-            if (umask 077 && mkdir -p "$SECURE_TEMP_DIR") 2>/dev/null; then
-                chmod 700 "$SECURE_TEMP_DIR" 2>/dev/null || true
-            fi
-        fi
+# Print an unused path for the temp file of a write to $1
+#
+# The file does not exist yet: the caller creates it with noclobber (O_EXCL) and
+# then works on the open descriptor only. If someone else may write in the
+# target directory, they could replace the file by a symlink, and a second
+# access by name would write to, or chmod, whatever it points to.
+#
+# Next to the target whenever its directory is writable: rename() is atomic
+# only within one filesystem. Across filesystems mv deletes the target and
+# copies, so a full disk destroys the old content and readers see a missing or
+# partial file. The leading dot keeps the file out of reader globs like *.prom.
+_sfu_temp_path() {
+    local target_dir
+    target_dir="$(dirname "$1")"
+
+    if [[ -w "$target_dir" ]]; then
+        mktemp -u "$target_dir/.sfu.XXXXXXXXXX"
+        return
+    fi
+
+    # umask in a subshell: the directory is never visible with loose
+    # permissions, and the caller's umask stays untouched
+    [[ -d "$SECURE_TEMP_DIR" ]] || (umask 077 && mkdir -p "$SECURE_TEMP_DIR") 2>/dev/null || true
+
+    local temp_dir="$SECURE_TEMP_DIR"
+    if ! _sfu_temp_dir_is_ours || ! chmod 700 "$SECURE_TEMP_DIR" 2>/dev/null; then
+        # A random name in the parent is safe in a sticky directory like /tmp
+        temp_dir="${SECURE_TEMP_DIR%/*}"
+        echo "WARNING: secure-file-utils.sh: '$SECURE_TEMP_DIR' does not belong to this user, using '$temp_dir'" >&2
+    fi
+    mktemp -u "$temp_dir/sfu.XXXXXXXXXX"
+}
+
+# Move the finished temp file $1 to the target $2; removes it on failure
+#
+# $3 = "explicit-mode": the temp file already has the mode the caller asked for.
+# Otherwise, where sudo is needed, it takes over the mode of an existing target.
+#
+# With sudo, the owner of an existing target is always kept: the temp file
+# belongs to the caller, and a plain "sudo mv" would hand a root-owned file
+# over to them. If that cannot be done the target stays untouched.
+_sfu_replace() {
+    local temp_file="$1" target="$2" mode="${3-}"
+    local target_dir
+    target_dir="$(dirname "$target")"
+
+    if [[ -w "$target_dir" ]]; then
+        mv "$temp_file" "$target" && return 0
+        _sfu_error "Failed to move temp file to target"
+        rm -f "$temp_file" 2>/dev/null || true
+        return 1
+    fi
+
+    # Absolute paths, so sudo does not resolve them through the caller's PATH
+    local mv_cmd chown_cmd
+    if ! mv_cmd="$(command -v mv)" || ! chown_cmd="$(command -v chown)"; then
+        _sfu_error "mv or chown command not found"
+    elif [[ ! -x "$target_dir" ]]; then
+        # An existing target would look like a new file here
+        _sfu_error "Cannot look into '$target_dir' to check for an existing target"
+    elif [[ -e "$target" && "$mode" != "explicit-mode" ]] &&
+        ! chmod --reference="$target" "$temp_file"; then
+        _sfu_error "Failed to keep the mode of '$target'"
+    elif [[ -e "$target" ]] && ! [[ -O "$target" && -G "$target" ]] &&
+        ! sudo "$chown_cmd" --reference="$target" "$temp_file"; then
+        _sfu_error "Failed to keep the owner of '$target' (sudo chown required)"
+    elif sudo "$mv_cmd" "$temp_file" "$target"; then
         return 0
+    else
+        _sfu_error "Failed to move temp file (sudo required)"
     fi
-
-    # Traditional /tmp mode
-    if [[ ! -d "$SECURE_TEMP_DIR" ]]; then
-        if (umask 077 && mkdir -p "$SECURE_TEMP_DIR") 2>/dev/null; then
-            chmod 700 "$SECURE_TEMP_DIR" 2>/dev/null || true
-        fi
-    fi
-    return 0
+    rm -f "$temp_file" 2>/dev/null || true
+    return 1
 }
 
 # Register a handler on EXIT without dropping a trap that is already set.
@@ -210,49 +295,36 @@ sfu_write_file() {
         _sfu_error "Target directory '$target_dir' does not exist"
         return 1
     }
+    # mv would move the temp file into the directory and report success
+    [[ ! -d "$target" ]] || { _sfu_error "Target '$target' is a directory"; return 1; }
 
-    _sfu_init_temp
     local temp_file
-    temp_file=$(mktemp "$SECURE_TEMP_DIR/${SCRIPT_NAME}.XXXXXXXXXX") || {
+    temp_file=$(_sfu_temp_path "$target") || {
         _sfu_error "Failed to create temp file"
         return 1
     }
+    _SFU_ACTIVE_TEMP="$temp_file"
 
-    if printf '%s' "$content" > "$temp_file"; then
-        if ! chmod "$perms" "$temp_file" 2>/dev/null; then
-            _sfu_error "Failed to set permissions $perms"
-            rm -f "$temp_file" 2>/dev/null || true
-            return 1
-        fi
+    # The subshell scopes noclobber, umask and descriptor 9
+    local rc=0
+    (
+        set -C
+        umask 077
+        {
+            printf '%s' "$content" >&9 || exit 1
+            # Without /proc (macOS) only the name is left
+            [[ -e /proc/self/fd/9 ]] && temp_file=/proc/self/fd/9
+            chmod "$perms" "$temp_file" 2>/dev/null || exit 2
+        } 9>"$temp_file"
+    ) || rc=$?
 
-        if [[ -w "$target_dir" ]] || [[ -w "$target" ]]; then
-            if mv "$temp_file" "$target"; then
-                return 0
-            else
-                _sfu_error "Failed to move temp file to target"
-                rm -f "$temp_file" 2>/dev/null || true
-                return 1
-            fi
-        else
-            local mv_cmd
-            mv_cmd="$(command -v mv)" || {
-                _sfu_error "mv command not found"
-                rm -f "$temp_file" 2>/dev/null || true
-                return 1
-            }
-            if sudo "$mv_cmd" "$temp_file" "$target"; then
-                return 0
-            else
-                _sfu_error "Failed to move temp file (sudo required)"
-                rm -f "$temp_file" 2>/dev/null || true
-                return 1
-            fi
-        fi
-    else
-        _sfu_error "Failed to write content to temp file"
-        rm -f "$temp_file" 2>/dev/null || true
-        return 1
-    fi
+    case "$rc" in
+        0) _sfu_replace "$temp_file" "$target" "${3:+explicit-mode}"; return ;;
+        2) _sfu_error "Failed to set permissions $perms" ;;
+        *) _sfu_error "Failed to write content to temp file" ;;
+    esac
+    rm -f "$temp_file" 2>/dev/null || true
+    return 1
 }
 
 # Append content (plus a newline) to a file
@@ -303,46 +375,33 @@ sfu_append_file() {
         return 1
     fi
 
+    # mv would move the temp file into the directory and report success
+    [[ ! -d "$target" ]] || { _sfu_error "Target '$target' is a directory"; return 1; }
+
     # Copy-and-replace: symlink, or target not writable by the caller
-    _sfu_init_temp
     local temp_file
-    temp_file=$(mktemp "$SECURE_TEMP_DIR/${SCRIPT_NAME}.XXXXXXXXXX") || {
+    temp_file=$(_sfu_temp_path "$target") || {
         _sfu_error "Failed to create temp file"
         return 1
     }
+    _SFU_ACTIVE_TEMP="$temp_file"
 
-    if [[ -f "$target" ]] && ! cp "$target" "$temp_file"; then
-        _sfu_error "Failed to copy existing file"
-        rm -f "$temp_file" 2>/dev/null || true
-        return 1
-    fi
+    # Exclusive creation and one descriptor, as in sfu_write_file
+    local rc=0
+    (
+        set -C
+        umask 077
+        {
+            if [[ -f "$target" ]]; then cat -- "$target" >&9 || exit 2; fi
+            printf '%s\n' "$content" >&9 || exit 1
+        } 9>"$temp_file"
+    ) || rc=$?
 
-    if ! printf '%s\n' "$content" >> "$temp_file"; then
-        _sfu_error "Failed to append content"
-        rm -f "$temp_file" 2>/dev/null || true
-        return 1
-    fi
-
-    if [[ -w "$target_dir" ]]; then
-        if mv "$temp_file" "$target"; then
-            return 0
-        fi
-        _sfu_error "Failed to move temp file to target"
-        rm -f "$temp_file" 2>/dev/null || true
-        return 1
-    fi
-
-    # Absolute path for mv so sudo does not resolve it through the caller's PATH
-    local mv_cmd
-    mv_cmd="$(command -v mv)" || {
-        _sfu_error "mv command not found"
-        rm -f "$temp_file" 2>/dev/null || true
-        return 1
-    }
-    if sudo "$mv_cmd" "$temp_file" "$target"; then
-        return 0
-    fi
-    _sfu_error "Failed to move temp file (sudo required)"
+    case "$rc" in
+        0) _sfu_replace "$temp_file" "$target"; return ;;
+        2) _sfu_error "Failed to copy existing file" ;;
+        *) _sfu_error "Failed to append content" ;;
+    esac
     rm -f "$temp_file" 2>/dev/null || true
     return 1
 }
@@ -366,9 +425,15 @@ sfu_append_line() {
 # Usage: sfu_validate_path "/path/to/check" "/allowed/base/path"
 # Returns: 0 if safe, 1 if unsafe
 #
+# The base is required: without one there is nothing to check against, and any
+# default would either refuse or accept every path. "/" accepts every path.
+#
 sfu_validate_path() {
-    local target_path="$1"
-    local allowed_base="${2:-/}"
+    local target_path="${1-}"
+    local allowed_base="${2-}"
+
+    [[ -n "$target_path" ]] || { _sfu_error "Path to check cannot be empty"; return 1; }
+    [[ -n "$allowed_base" ]] || { _sfu_error "Allowed base path is missing"; return 1; }
 
     command -v realpath >/dev/null || {
         _sfu_error "realpath command not found (install coreutils)"
@@ -388,9 +453,11 @@ sfu_validate_path() {
         return 1
     }
 
-    # Boundary-safe check: exact match OR subdirectory
+    # Boundary-safe check: exact match OR subdirectory. The prefix is empty for
+    # the base /. It needs its own variable: Bash does not match "${x%/}"/* here
+    local prefix="${resolved_base%/}"
     case "$resolved_target" in
-        "$resolved_base" | "$resolved_base"/*) return 0 ;;
+        "$resolved_base" | "$prefix"/*) return 0 ;;
         *)
             _sfu_error "Path '$target_path' is outside allowed base '$allowed_base'"
             return 1
@@ -416,7 +483,6 @@ sfu_setup_wd_protection() {
 
     # shellcheck disable=SC2155
     SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[1]}")")" && pwd)"
-    readonly SCRIPT_DIR
 
     _sfu_chain_exit_trap 'sfu_cleanup_wd_protection'
 
@@ -426,17 +492,18 @@ sfu_setup_wd_protection() {
 
 # Cleanup working directory protection
 sfu_cleanup_wd_protection() {
+    # Temp file of a write that a signal interrupted; after a completed write
+    # the path no longer exists. Before the cd: the path can be relative.
+    [[ -z "$_SFU_ACTIVE_TEMP" ]] || rm -f "$_SFU_ACTIVE_TEMP" 2>/dev/null || true
+
     if [[ -n "${ORIGINAL_PWD:-}" ]]; then
         cd "$ORIGINAL_PWD" 2>/dev/null || true
     fi
 
-    if [[ -d "$SECURE_TEMP_DIR" ]]; then
-        find "$SECURE_TEMP_DIR" -name "${SCRIPT_NAME}.*" -type f -delete 2>/dev/null || true
-
-        # Only age-cleanup in /tmp mode (not StateDirectory)
-        if [[ -z "${STATE_DIRECTORY:-}" ]]; then
-            find "$SECURE_TEMP_DIR" -type f -mmin +60 -delete 2>/dev/null || true
-        fi
+    # Leftovers of a crash. By age, not by script name: a second instance of the
+    # same script can be writing right now
+    if _sfu_temp_dir_is_ours; then
+        find "$SECURE_TEMP_DIR" -type f -mmin +60 -delete 2>/dev/null || true
     fi
     return 0
 }
@@ -463,7 +530,7 @@ sfu_cleanup_wd_protection() {
 sfu_heredoc() {
     local target=""
     local mode="write"
-    local perms="600"
+    local perms=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in

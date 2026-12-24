@@ -22,9 +22,17 @@ If you discover a security vulnerability in Bash Production Toolkit, please repo
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 3.x.x   | :white_check_mark: |
+| 4.x.x   | :white_check_mark: |
+| 3.x.x   | :x:                |
 | 2.x.x   | :x:                |
 | 1.x.x   | :x:                |
+
+The 3.x line ended with v4.0.0; there are no backports to it. On 3.x and older,
+`secure-file-utils.sh` uses a temp directory with a predictable name in `/tmp`
+without checking who owns it, so another local user can replace the content of the
+files it writes (CWE-379), `on_device` and `not_on_device` in
+`device-detection.sh` pass their arguments to `eval` (CWE-95), and `alerts.sh`
+shows the webhook URL with its token in the process list (CWE-214).
 
 The 2.x line ended with v3.0.0, which reworked the output channels of
 `logging.sh`; there are no backports to it. That includes the fix in

@@ -23,18 +23,20 @@ Utility libraries provide specialized helper functions for production systems:
 
 **Key Features**:
 - Mountpoint validation (prevent backup to unmounted drives)
+- Refuses targets on the root partition (unless `BACKUP_ALLOW_ROOT=true`)
 - Target directory validation (existence, writability)
 - Disk space checks (prevent backup failures due to full disk)
-- Backup target locking (prevent concurrent backups)
-- Performance: ~0.01s per validation
+
+There is no locking: a script that must not run twice at the same time needs its own lock.
 
 **Key Functions**:
 ```bash
-validate_backup_target "path"                   # Validate backup target
-is_mountpoint "path"                            # Check if path is mountpoint
-check_disk_space "path" "required_gb"           # Check available disk space
-lock_backup_target "path"                       # Lock backup target
-unlock_backup_target "path"                     # Unlock backup target
+check_backup_target "path" [min_gb] [verbose]   # All checks, returns 1 if one fails
+pre_backup_checks "path" [min_gb]               # Same, with verbose output
+check_mountpoint "path"                         # Is something mounted exactly here?
+is_on_root_partition "path"                     # Also for a path that does not exist yet
+require_not_on_root "path"                      # Error if it is
+get_backup_path "subpath"                       # Path below BACKUP_BASE_DIR
 ```
 
 **Documentation**: [BACKUP_SAFETY.md](../../docs/utilities/BACKUP_SAFETY.md)
@@ -46,29 +48,24 @@ unlock_backup_target "path"                     # Unlock backup target
 **Purpose**: Multi-device identification and routing
 
 **Key Features**:
-- Hostname-based device detection
-- Device-specific repository root paths
-- Architecture detection (x86_64, aarch64, armv7l)
-- User detection (current user context)
-- Configuration file support (`~/.device-config`)
-- Performance: ~0.001s per detection call
+- Device detection by registered patterns, config file, hostname and IP
+- Architecture detection (`arm64`, `x86_64`, `armv7l`)
+- Commands that run only on one device, or on all but one
 
 **Key Functions**:
 ```bash
 detect_device                                   # Get current device name
-get_device_repo_root                            # Get device-specific repo root
-get_device_arch                                 # Get device architecture
-get_device_user                                 # Get device primary user
-is_device "device_name"                         # Check if on specific device
+register_device "hostname_pattern" "device_id"  # Add a mapping
+on_device "device_id" command [args...]         # Run only on this device
+not_on_device "device_id" command [args...]     # Run on all others
+get_device_architecture                         # Get CPU architecture
+get_device_info [field]                         # hostname, ip, arch, os, kernel
 ```
 
 **Configuration**:
 ```bash
-# Optional: ~/.device-config
-DEVICE_NAME="my-server"
-DEVICE_REPO_ROOT="/opt/myapp"
-DEVICE_ARCH="x86_64"
-DEVICE_USER="admin"
+DEVICE_CONFIG_FILE="/etc/myapp/devices.yml"     # Optional, needs yq
+DEVICE_OVERRIDE="my-server"                     # Optional, for testing
 ```
 
 **Documentation**: [DEVICE_DETECTION.md](../../docs/utilities/DEVICE_DETECTION.md)
@@ -82,15 +79,16 @@ DEVICE_USER="admin"
 **Key Features**:
 - Calculate relative paths between two files
 - Markdown-aware (useful for documentation link generation)
-- Symlink resolution
-- Directory traversal handling
-- Performance: ~0.005s per calculation
+- Paths relative to a project root (nearest parent with `.git`)
 
 **Key Functions**:
 ```bash
 calculate_relative_path "from_path" "to_path"   # Calculate relative path
-resolve_symlink "path"                          # Resolve symlink to target
-normalize_path "path"                           # Normalize path (remove .., .)
+to_project_relative "path" [project_root]       # Path below the project root
+normalize_markdown_path "path"                  # Drop the anchor, add .md
+validate_path_exists "path" [type]              # Check that it exists
+calculate_path_depth "path"                     # Number of directories
+is_docs_path "path" [docs_dir]                  # Is it below the docs directory?
 ```
 
 **Documentation**: [PATH_CALCULATOR.md](../../docs/utilities/PATH_CALCULATOR.md)
@@ -135,37 +133,20 @@ TOOLKIT="/path/to/bash-production-toolkit/src"
 source "${TOOLKIT}/foundation/logging.sh"
 source "${TOOLKIT}/utilities/backup-safety.sh"
 
-# Validate backup target before starting backup
-BACKUP_TARGET="/mnt/backup-drive"
+BACKUP_TARGET="/mnt/backup-drive/daily"
 
-if ! is_mountpoint "$BACKUP_TARGET"; then
-    log_error "Backup target $BACKUP_TARGET is not a mountpoint"
-    exit 1
-fi
-
-if ! validate_backup_target "$BACKUP_TARGET"; then
+# Mounted, not on the root partition, writable, at least 10 GB free.
+# The library prints which check failed
+if ! check_backup_target "$BACKUP_TARGET" 10; then
     log_error "Backup target validation failed"
     exit 1
 fi
 
-# Check disk space (require at least 10 GB)
-if ! check_disk_space "$BACKUP_TARGET" 10; then
-    log_error "Insufficient disk space on $BACKUP_TARGET"
-    exit 1
-fi
-
-# Lock backup target (prevent concurrent backups)
-if ! lock_backup_target "$BACKUP_TARGET"; then
-    log_error "Backup already in progress"
-    exit 1
-fi
-
-# Perform backup...
 log_info "Starting backup to $BACKUP_TARGET"
-# ... backup operations ...
-
-# Unlock backup target
-unlock_backup_target "$BACKUP_TARGET"
+if ! rsync -a /data/ "$BACKUP_TARGET/"; then
+    log_error "Backup failed"
+    exit 1
+fi
 log_notice "Backup completed successfully"
 ```
 
@@ -180,21 +161,22 @@ TOOLKIT="/path/to/bash-production-toolkit/src"
 source "${TOOLKIT}/foundation/logging.sh"
 source "${TOOLKIT}/utilities/device-detection.sh"
 
-# Detect current device
-DEVICE=$(detect_device)
-REPO_ROOT=$(get_device_repo_root)
+# Own names for own hosts; without a match the built-in patterns apply
+register_device "nas-*" "nas"
 
+# Detect once in this shell, so that later calls use the cached result
+detect_device >/dev/null
+DEVICE=$(detect_device)
 log_info "Running on device: $DEVICE"
-log_info "Repository root: $REPO_ROOT"
 
 # Device-specific logic
 case "$DEVICE" in
-    pi-router)
-        log_info "Running on Pi Router - enabling network monitoring"
+    router)
+        log_info "Running on a router - enabling network monitoring"
         enable_network_monitoring=true
         ;;
     nas)
-        log_info "Running on NAS - enabling storage monitoring"
+        log_info "Running on a NAS - enabling storage monitoring"
         enable_storage_monitoring=true
         ;;
     *)
@@ -252,14 +234,14 @@ fi
 
 - **Bash 4.2+** - Required by `logging.sh` and everything that loads it
 - **Standard Unix utilities** - coreutils (mkdir, df, mountpoint, realpath)
-- **Optional**: Configuration files (`~/.device-config` for device-detection.sh)
+- **Optional**: `yq` for the YAML device map of device-detection.sh
 
 ## Best Practices
 
 1. **Always validate backup targets** - Prevent data loss via mountpoint checks
 2. **Use device detection for multi-host scripts** - Avoid hardcoded paths
-3. **Cache device detection results** - Call once per script execution
-4. **Normalize paths before comparison** - Use `normalize_path()` for reliable comparisons
+3. **Detect the device once** - Call `detect_device >/dev/null` at the start; `$(detect_device)` and `on_device` then use the cached result
+4. **Resolve paths before comparison** - Use `realpath -m`, or `to_project_relative` below a project root
 5. **Add jitter when many clients retry** - Set `RETRY_JITTER>0` to avoid retry storms
 
 ## See Also

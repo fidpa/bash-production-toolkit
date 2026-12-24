@@ -24,14 +24,13 @@ and its own document under [docs/](docs/).
   called from a script you maintain. The repository has no daemon, no systemd unit,
   and no state of its own beyond the directories the alert libraries write to.
 - **`secure-file-utils.sh` is hygiene, not a security boundary.** A write goes to a
-  `0700` temp directory under `TMPDIR` (or systemd's `STATE_DIRECTORY`), gets its
-  permissions set there, and is then moved into place, so a reader sees either the
-  old file or the new one, never a half-written or briefly world-readable one. The
-  rename is what makes that true, so it holds only while temp directory and target
-  sit on the same filesystem; across filesystems `mv` copies. It does not sandbox
-  the caller either, and when the target directory is not writable it falls back to
-  `sudo mv` - the caller decides whether that is acceptable. Appends are the
-  exception: when the caller can write the target, `sfu_append_file` appends in
+  temp file next to the target, gets its permissions set there, and is then renamed
+  into place, so a reader sees either the old file or the new one, never a
+  half-written or briefly world-readable one, and a full disk leaves the old file
+  alone. It does not sandbox the caller. When the target directory is not writable it
+  falls back to `sudo mv` from a `0700` temp directory and keeps the owner of an
+  existing file with `sudo chown` - the caller decides whether that is acceptable.
+  Appends are the exception: when the caller can write the target, `sfu_append_file` appends in
   place, which keeps mode, owner and inode and loses no concurrent lines, but a
   crash mid-write can leave a partial last line.
 - **Linux first.** `simple-logging.sh` is written for Linux and macOS, the rest
@@ -39,8 +38,9 @@ and its own document under [docs/](docs/).
   systemd handlers of `error-handling.sh` have no macOS equivalent. `logging.sh`,
   and with it everything that loads it, needs Bash 4.2+; no library runs on the
   Bash 3.2 that ships as `/bin/bash` on macOS.
-- **The test suite covers one library.** `retry.sh` has unit tests; the other nine
-  are covered only by the smoke test that runs four examples end to end. See
+- **The test suite does not cover everything.** Eight of the ten libraries have unit
+  tests, most of them for faults that were fixed, not for every function;
+  `simple-logging.sh` and `path-calculator.sh` have none of their own. See
   [Testing](#testing) for what that does and does not prove.
 
 ## Libraries
@@ -49,10 +49,10 @@ and its own document under [docs/](docs/).
 
 | Library | What it does |
 |---------|--------------|
-| [logging.sh](docs/foundation/LOGGING.md) | Six log levels along RFC 5424, all output on stderr; under systemd each line reaches the journal with its own priority. JSON output, opt-in log file with size-based rotation (`LOG_ROTATE_SIZE`, default `10M`) |
+| [logging.sh](docs/foundation/LOGGING.md) | Six log levels along RFC 5424, all output on stderr; under systemd each line reaches the journal with its own priority. JSON output, opt-in log file; `check_log_rotation` rotates it by size when the script calls it |
 | [simple-logging.sh](docs/foundation/LOGGING.md#comparison-loggingsh-vs-simple-loggingsh) | Terminal plus file logging for hooks and short scripts, five levels, no journald |
 | [secure-file-utils.sh](docs/foundation/SECURE_FILE_UTILS.md) | `sfu_write_file` and `sfu_heredoc` write through a private temp file, `sfu_append_file` appends in place where it can; `sfu_validate_path` rejects paths outside a given base |
-| [error-handling.sh](docs/foundation/ERROR_HANDLING.md) | `set_error_traps` with stack traces, `safe_execute_cmd` and `safe_execute_fn` that run commands without `eval`, plus handlers for network, Docker and systemd failures that print the diagnosis commands. Requires `logging.sh` |
+| [error-handling.sh](docs/foundation/ERROR_HANDLING.md) | `set_error_traps` with stack traces, `safe_execute_cmd` and `safe_execute_fn` that run commands without `eval`, plus handlers for network, Docker and systemd failures. The handlers print a diagnosis and also act: they bring an interface up, start an exited container, remove a dead one, and restart or start a service, with `sudo` where needed. Requires `logging.sh` |
 
 ### Monitoring
 
@@ -138,7 +138,8 @@ source line that follows reads
 
 Everything is configured through environment variables set before sourcing.
 [config/toolkit.env.example](config/toolkit.env.example) lists all of them with
-their defaults; the table below is the subset that changes behaviour most often.
+their defaults; load your copy in the script itself, because its values are not exported.
+The table below is the subset that changes behaviour most often.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -148,24 +149,26 @@ their defaults; the table below is the subset that changes behaviour most often.
 | `LOG_TO_FILE` | `false` | Also write the log file (`LOG_FILE`, default `${LOG_DIR}/script.log`) |
 | `LOG_DIR` | `/var/log` | Directory for the log file, used only with `LOG_TO_FILE=true` |
 | `LOG_PERFORMANCE` | `false` | Log a metrics line at exit; installs an EXIT trap, so set it before sourcing |
-| `LOG_ROTATE_SIZE` | `10M` | Size at which the log file is rotated |
+| `LOG_ROTATE_SIZE` | `10M` | Size from which `check_log_rotation` rotates the log file; the script has to call it |
 | `LOG_ROTATE_COUNT` | `5` | Rotated files kept |
 | `ALERT_WEBHOOK_URL` | none, required | Slack-compatible webhook endpoint for `alerts.sh` |
 | `ALERT_WEBHOOK_CACERT` | unset | CA certificate for a self-signed endpoint |
 | `ALERTS_PREFIX` | `[System]` | Prefix on every alert message |
 | `RATE_LIMIT_SECONDS` | `1800` | Cooldown per alert type |
 | `ENABLE_RECOVERY_ALERTS` | `true` | Send a message when a condition clears |
-| `STATE_DIR` | `/var/lib/alerts` | Rate-limit state of `alerts.sh` |
+| `STATE_DIR` | `/var/lib/alerts` | Rate-limit state of `alerts.sh`; under systemd the default is the unit's `StateDirectory=` |
 | `SMART_ALERT_GRACE_PERIOD` | `180` | Seconds an event must persist before it alerts |
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Minimum outage length for a recovery message |
 | `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Reserved; aggregation is not implemented and the value has no effect |
 | `SMART_ALERT_QUIET_PERIOD` | `3600` | Events not seen for this long are dropped by `sa_cleanup_old_events` |
-| `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State of `smart-alerts.sh` |
+| `SMART_ALERT_RETRY_INTERVAL` | `300` | Seconds between two attempts to deliver the same alert |
+| `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State of `smart-alerts.sh`; under systemd the default is `smart-alerts/` in the unit's `StateDirectory=` |
 | `RETRY_BASE_DELAY` | `1` | First delay in seconds, doubled per attempt |
 | `RETRY_MAX_DELAY` | `60` | Cap on the delay |
 | `RETRY_JITTER` | `0` | Random seconds added on top, `0` turns jitter off |
 | `BACKUP_BASE_DIR` | `/opt/backups` | Base directory for `get_backup_path` |
 | `BACKUP_MIN_FREE_GB` | `10` | Free space a backup target must have |
+| `BACKUP_ALLOW_ROOT` | `false` | `true` accepts a backup target on the root partition |
 | `DEVICE_CONFIG_FILE` | `devices.yml` next to the library | YAML device map, read with `yq` if present |
 | `DEVICE_OVERRIDE` | unset | Force a device name, for testing |
 
@@ -202,21 +205,23 @@ The [examples/](examples/) directory holds runnable scripts:
 
 ## Testing
 
-The test suite is pure Bash with no `bats` and no other dependency:
+The test suite is pure Bash with no `bats`:
 
 ```bash
 bash tests/run-all.sh
 ```
 
-`run-all.sh` picks up every `test-*.sh` and `smoke-*.sh` in `tests/`. Today those are
-unit tests for `retry.sh` and a smoke test that runs examples 01, 02, 04, 05 and 07
-and fails if one of them exits non-zero. That proves the dependency-free libraries
-load and run; it does not exercise the journal, webhooks or the backup and device
-checks, which need a host to be true about.
+`run-all.sh` picks up every `test-*.sh` and `smoke-*.sh` in `tests/`: unit tests per
+library, and a smoke test that runs examples 01, 02, 04, 05 and 07 and fails if one of
+them exits non-zero. The unit tests replace `curl`, `docker`, `sudo` and `df` with
+functions, so they touch no service and need no privileges; only `jq` has to be
+installed. What they do not exercise is the journal, a real webhook, a real `sudo` and a
+real mount.
 
 CI (`ci.yml`) runs on every push and pull request against `main`: ShellCheck at
 `--severity=error` over `src`, `examples` and `tests`, a `bash -n` syntax check over
-the same files, and this suite.
+the same files, and this suite. Pushing a `v*` tag runs the same checks on the tagged
+commit, and `release.yml` publishes the release only if they pass.
 
 ## Contributing
 

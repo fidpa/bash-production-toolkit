@@ -13,19 +13,19 @@ This document describes the design patterns, dependencies, and conventions used 
          ▼                    ▼                    ▼
 ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
 │  smart-alerts   │  │ error-handling  │  │ device-detection│
-│    (v2.2.0)     │  │    (v1.1.0)     │  │    (v1.0.0)     │
+│    (v2.3.0)     │  │    (v1.1.1)     │  │    (v2.0.0)     │
 └────────┬────────┘  └────────┬────────┘  └─────────────────┘
          │                    │
          ▼                    ▼
 ┌─────────────────┐  ┌─────────────────┐
 │     alerts      │  │    logging      │◄─────────────────────┐
-│    (v2.1.0)     │  │    (v3.0.0)     │                      │
+│    (v2.2.0)     │  │    (v3.1.0)     │                      │
 └────────┬────────┘  └────────┬────────┘                      │
          │                    │                               │
          ▼                    ▼                               │
 ┌─────────────────────────────────────────┐          ┌────────┴────────┐
-│         secure-file-utils (v1.2.0)      │          │ path-calculator │
-│              (FOUNDATION)               │          │    (v1.0.1)     │
+│         secure-file-utils (v2.0.0)      │          │ path-calculator │
+│              (FOUNDATION)               │          │    (v1.1.0)     │
 └─────────────────────────────────────────┘          └─────────────────┘
 ```
 
@@ -110,13 +110,18 @@ source /path/to/error-handling.sh  # Also sources logging.sh internally
 
 ### State Directories
 
-Libraries that maintain state use these patterns:
+`alerts.sh` and `smart-alerts.sh` look for their state directory in this order:
+
+1. `STATE_DIR` or `SMART_ALERT_STATE_DIR`, if set
+2. `STATE_DIRECTORY`, which systemd sets for units with `StateDirectory=` (the first of several
+   entries). `smart-alerts.sh` uses the subdirectory `smart-alerts/` in it
+3. `/var/lib/alerts` or `/var/lib/smart-alerts`
+
+A script with state of its own can do the same:
 
 ```bash
-# Prefer systemd StateDirectory if available
 STATE_DIR="${STATE_DIRECTORY:-/var/lib/myapp}"
-
-# Ensure directory exists
+STATE_DIR="${STATE_DIR%%:*}"   # several StateDirectory= entries are separated by colons
 mkdir -p "${STATE_DIR}"
 ```
 
@@ -138,27 +143,20 @@ This prevents:
 
 ### Fallback Pattern
 
-Libraries that optionally use logging.sh provide fallbacks:
+A library that uses logging.sh optionally must not replace functions of the script that
+sources it. It announces itself as a dependency, and defines a fallback for each function
+that is still missing:
 
 ```bash
-# Check if logging.sh is loaded
-if [[ -n "${_LOGGING_LOADED:-}" ]]; then
-    log_info "Message using logging.sh"
-else
-    echo "[INFO] Message using echo fallback" >&2
-fi
+# logging.sh loads nothing if the script already has log_* functions
+_LOGGING_AS_DEPENDENCY=true source "${LIB_DIR}/../foundation/logging.sh" 2>/dev/null || true
+
+declare -F log_info >/dev/null  || log_info()  { echo "[INFO] $*" >&2; }
+declare -F log_error >/dev/null || log_error() { echo "[ERROR] $*" >&2; }
 ```
 
-### Common Pattern
-
-```bash
-# Define fallback functions if logging.sh not loaded
-if ! declare -f log_info >/dev/null 2>&1; then
-    log_info() { echo "[INFO] $*" >&2; }
-    log_error() { echo "[ERROR] $*" >&2; }
-    log_debug() { [[ "${VERBOSE:-}" == "true" ]] && echo "[DEBUG] $*" >&2; }
-fi
-```
+Fallbacks write to stderr and return 0: a trailing `[[ ... ]] && echo` returns 1 and ends a
+script that runs with `set -e`.
 
 ## Configuration Pattern
 

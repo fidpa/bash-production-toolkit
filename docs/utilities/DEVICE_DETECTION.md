@@ -1,4 +1,4 @@
-# Device Detection Library (v1.0.0)
+# Device Detection Library (v2.0.0)
 
 Multi-strategy device detection for scripts that run across different hosts. Supports hostname patterns, IP-based detection, and custom device registration.
 
@@ -34,10 +34,11 @@ source /path/to/bash-production-toolkit/src/utilities/device-detection.sh
 The library uses multiple strategies in order:
 
 1. **Environment override** (`DEVICE_OVERRIDE`)
-2. **Config file** (if `yq` available)
-3. **Hostname patterns**
-4. **IP-based fallback**
-5. **Default: "unknown"**
+2. **Mappings from `register_device`**
+3. **Config file** (if `yq` available)
+4. **Hostname patterns**
+5. **IP-based fallback**
+6. **Default: "unknown"**
 
 ## API Reference
 
@@ -51,7 +52,7 @@ Detect the current device type.
 
 **Returns:** Device identifier string (e.g., "router", "server", "laptop")
 
-**Caching:** Result is cached in `_DETECTED_DEVICE` for performance.
+**Caching:** The result is kept in `_DETECTED_DEVICE`, see [Caching](#caching).
 
 **Example:**
 ```bash
@@ -149,7 +150,8 @@ hostname=$(get_device_info hostname)
 register_device "pattern" "device_id"
 ```
 
-Register a custom device mapping at runtime.
+Register a custom device mapping at runtime. If several patterns match the hostname, the one
+registered first wins, so register the more specific pattern first.
 
 **Parameters:**
 | Parameter | Description |
@@ -174,7 +176,8 @@ device=$(detect_device)  # Returns "production" on prod-web-01
 on_device "device_id" command [args...]
 ```
 
-Run command only on specific device.
+Run command only on specific device. The arguments are passed on unchanged and never evaluated
+by the shell. For a pipe, `&&` or an assignment, put it into a function and pass its name.
 
 **Example:**
 ```bash
@@ -186,6 +189,10 @@ on_device "server" docker-compose up -d
 
 # Can be used with any command
 on_device "laptop" echo "Running on laptop"
+
+# Several commands: use a function
+update_stack() { docker compose pull && docker compose up -d; }
+on_device "server" update_stack
 ```
 
 ### not_on_device
@@ -231,9 +238,12 @@ device=$(detect_device)  # Always returns "router"
 |---------|-----------|
 | `*router*`, `*gateway*` | router |
 | `*nas*`, `*storage*`, `*server*` | server |
-| `*pi*`, `*raspberry*` | raspberry-pi |
+| `*raspberry*`, or `pi`, `rpi`, `raspi` as a word (`pi4`, `my-pi`, `pi-hole`) | raspberry-pi |
 | `*laptop*`, `*notebook*`, `*dell*`, `*thinkpad*` | laptop |
 | `*desktop*`, `*workstation*` | desktop |
+
+A hostname that only contains the letters "pi" (`homepi`, `api01`) counts as a Raspberry Pi if
+`/proc/device-tree/model` says that the hardware is one.
 
 ### IP-Based Fallback
 
@@ -320,15 +330,14 @@ server:
 "
 
 # Device-specific additions
-on_device "router" CONFIG+="
-  firewall: enabled
+case "$(detect_device)" in
+    router) CONFIG+="  firewall: enabled
   nat: true
-"
-
-on_device "server" CONFIG+="
-  workers: 8
+" ;;
+    server) CONFIG+="  workers: 8
   database: postgresql://localhost/app
-"
+" ;;
+esac
 
 echo "$CONFIG" > /etc/myapp/config.yaml
 ```
@@ -422,16 +431,16 @@ If `yq` is available, you can use a YAML config file:
 ```yaml
 # devices.yml
 devices:
-  production-web-01:
-    type: webserver
-    role: primary
-  production-web-02:
-    type: webserver
-    role: secondary
-  production-db-01:
-    type: database
-    role: primary
+  - hostname: production-web-01   # as printed by hostname -s
+    id: webserver                 # returned by detect_device
+  - hostname: production-web-02
+    id: webserver
+  - hostname: production-db-01
+    id: database
 ```
+
+`devices` is a list, and only `hostname` and `id` are read. A host that is not listed is detected
+by its hostname and IP. If `yq` cannot read the file, its error and a warning go to stderr.
 
 ```bash
 export DEVICE_CONFIG_FILE="/etc/myapp/devices.yml"
@@ -442,20 +451,20 @@ device=$(detect_device)  # Uses YAML config if available
 
 ## Caching
 
-Detection results are cached to avoid repeated system calls:
+The result is kept in the shell that runs the detection. `$(...)` is a subshell, so
+`device=$(detect_device)` on its own detects again on every call. Call the function once
+without `$(...)` first; later calls, also those in `on_device`, then use its result:
 
 ```bash
-# First call - performs detection
-device=$(detect_device)  # ~10ms
-
-# Subsequent calls - returns cached result
-device=$(detect_device)  # ~0ms
+detect_device >/dev/null      # detects and keeps the result
+device=$(detect_device)       # uses it
+on_device "server" uptime     # so does this
 ```
 
 To force re-detection:
 ```bash
 unset _DETECTED_DEVICE
-device=$(detect_device)  # Re-detects
+detect_device >/dev/null
 ```
 
 ## See Also

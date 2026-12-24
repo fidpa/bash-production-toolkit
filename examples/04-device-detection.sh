@@ -46,9 +46,9 @@ echo ""
 
 # Device-conditional execution
 log_info "Device-conditional execution..."
-on_device "server" "echo 'Running on server'"
-on_device "router" "echo 'Running on router'"
-on_device "unknown" "echo 'Running on unknown device'"
+on_device "server" echo "Running on server"
+on_device "router" echo "Running on router"
+on_device "unknown" echo "Running on unknown device"
 
 echo ""
 

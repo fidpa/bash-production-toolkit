@@ -1,7 +1,7 @@
-# Smart Alerts Library (v2.2.0)
+# Smart Alerts Library (v2.3.0)
 
 Advanced event tracking with grace periods and intelligent recovery detection. Prevents alert fatigue from transient issues.
-Uses `send_alert()` from alerts.sh v2.0.0 (webhook-generic, no Telegram dependency).
+Uses `send_alert()` from alerts.sh v2.2.0 (webhook-generic, no Telegram dependency).
 
 ## Quick Start
 
@@ -79,9 +79,13 @@ source /path/to/bash-production-toolkit/src/monitoring/smart-alerts.sh
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Min downtime for recovery alert (5 min) |
 | `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Event aggregation window (5 min) - reserved for future use, currently has no effect |
 | `SMART_ALERT_QUIET_PERIOD` | `3600` | Seconds without a new `sa_register_event` after which `sa_cleanup_old_events` drops an event (1 h) |
-| `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State file directory |
+| `SMART_ALERT_RETRY_INTERVAL` | `300` | Seconds between two attempts to deliver the same alert (5 min) |
+| `SMART_ALERT_STATE_DIR` | see below | State file directory |
 
 All values are read once when the library is sourced; set them before `source`.
+
+Without `SMART_ALERT_STATE_DIR` the state is in `smart-alerts/` below the unit's `StateDirectory=`
+under systemd, and in `/var/lib/smart-alerts` otherwise.
 
 ### Configuration Examples
 
@@ -115,6 +119,13 @@ $SMART_ALERT_STATE_DIR/
 └── pending/    # Pending event markers
 ```
 
+An event is stored as `<event_type>_<identifier>.json`, without characters other than letters,
+digits, `_`, `.` and `-`. If another event already has that name (`/var` and `var`), a checksum is
+added: `<event_type>_<identifier>~<checksum>.json`.
+
+**Returns:** 0 if events can be recorded, 1 with a logged error if the directory cannot be
+created or written. The other functions call `sa_init` themselves.
+
 ### sa_register_event
 
 ```bash
@@ -134,13 +145,17 @@ Register an event occurrence.
 **Behavior:**
 1. First occurrence: Creates pending event, starts grace period
 2. Repeated: Updates `last_seen` timestamp (no new alert, no new grace period)
-3. Critical event, first occurrence: Sends alert immediately (no grace period) and marks
-   the event as alerted
+3. Critical event: Sends the alert immediately (no grace period) and marks the event as
+   alerted. If the alert is not delivered, the event stays pending and is sent again by a
+   later registration, at the earliest after `SMART_ALERT_RETRY_INTERVAL`
 
 **Returns:**
-- 0 in normal operation, for pending, repeated and critical events alike. The return
+- 0: the event was recorded, for pending, repeated and critical events alike. The return
   value does not tell whether an alert was sent: a failed delivery of a critical alert
-  is logged by alerts.sh, not returned, and the event is marked as alerted anyway.
+  is logged, not returned.
+- 1: the event could not be recorded, usually because `SMART_ALERT_STATE_DIR` is not
+  writable. The error log contains the message of the lost event. A critical event is sent
+  anyway, on every registration.
 
 **Example:**
 ```bash
@@ -164,9 +179,22 @@ Process pending events and send alerts for exceeded grace periods.
 
 **Behavior:**
 1. Scans pending events
-2. If grace period exceeded (measured from `first_seen`): sends the alert via
-   `send_alert "<event_type>_<identifier>" "<message>"`, marks the event as "alerted"
-3. The event is marked as "alerted" even if delivery failed; it is not retried
+2. If grace period exceeded (measured from `first_seen`): sends the alert via `send_alert`
+   and marks the event as "alerted". The severity comes from the event type
+   (`SERVICE_DOWN` is critical), the cooldown counts per event type and identifier
+   (`rate_key` `<event_type>_<identifier>`)
+3. If the delivery fails or the rate limit suppresses the alert, the event stays pending.
+   A call after `SMART_ALERT_RETRY_INTERVAL` tries again. The failure is logged, not returned
+4. Critical events whose delivery failed are retried without waiting for the grace period
+
+While the webhook is unreachable, one attempt can block the loop for up to 40 seconds:
+alerts.sh allows 10 seconds per request and starts retries for 30 seconds.
+`SMART_ALERT_RETRY_INTERVAL` keeps this from happening on every call.
+
+An event file that cannot be read, for example an empty one after a full disk, is skipped with a
+logged error. The next `sa_register_event` for that event replaces it.
+
+**Returns:** 0, or 1 if the event state cannot be read or written.
 
 **Example:**
 ```bash
@@ -201,7 +229,10 @@ Register that an event has recovered.
 1. No state file for this event: Nothing happens
 2. Event never alerted, or downtime (since `first_seen`) < `SMART_ALERT_RECOVERY_THRESHOLD`:
    Clear silently
-3. Event alerted and downtime >= threshold: Send recovery alert, then clear
+3. Event alerted and downtime >= threshold: Send recovery alert, then clear. A recovery
+   message that cannot be delivered is logged, not repeated
+
+**Returns:** 0, or 1 if the state file cannot be removed.
 
 **Example:**
 ```bash
@@ -230,13 +261,15 @@ Drop events that have not been registered for longer than the quiet period.
 **Behavior:**
 1. Scans all events, pending and alerted
 2. Quiet time is measured from `last_seen` inside the state file (not the file's mtime)
-3. Events quiet for `max_quiet_seconds` or longer are deleted — **without** a recovery
-   message
-4. A state file that cannot be read or has no valid timestamp counts as old and is
+3. Alerted events quiet for `max_quiet_seconds` or longer are deleted — **without** a
+   recovery message
+4. An event whose alert was not delivered yet stays, so that it still arrives after a longer
+   webhook outage. After 7 quiet days it is deleted, with an error in the log
+5. A state file that cannot be read or has no valid timestamp counts as old and is
    deleted as well
-5. An event that keeps being registered keeps a fresh `last_seen` and stays; it is not
+6. An event that keeps being registered keeps a fresh `last_seen` and stays; it is not
    re-alerted
-6. Does nothing when `SMART_ALERT_ENABLED=false`
+7. Does nothing when `SMART_ALERT_ENABLED=false`
 
 Why it is needed: an event that was alerted but never passed to `sa_register_recovery`
 (the check that would report the recovery was removed, renamed or never written) would
@@ -245,11 +278,11 @@ otherwise keep its state file forever. Every later occurrence of the same
 cleanup has dropped it, the next occurrence starts a new grace period and alerts again.
 
 Choose a quiet period well above the interval in which your checks re-register an
-ongoing event; `0` drops every event.
+ongoing event; `0` drops every alerted event.
 
 **Returns:**
 - 0: Success (also when nothing was dropped)
-- 1: `max_quiet_seconds` is not a non-negative integer
+- 1: `max_quiet_seconds` is not a non-negative integer, or the state directory is not writable
 
 **Example:**
 ```bash
@@ -327,9 +360,12 @@ fi
                       ▲
                       │
         quiet longer than SMART_ALERT_QUIET_PERIOD
-        (cleanup_old_events, from PENDING or ALERTED,
-         no recovery message)
+        (cleanup_old_events, from ALERTED; from PENDING
+         only after 7 days; no recovery message)
 ```
+
+The step to `ALERTED` requires a successful delivery. Until then the event is `PENDING`,
+critical types included. If it recovers before that, it is cleared silently.
 
 `DROPPED` is not stored: the state file is simply removed. Only `pending` and
 `alerted` appear in the `status` field.
@@ -350,6 +386,8 @@ Events are stored as JSON:
     "status": "pending"
 }
 ```
+
+After an attempt that did not deliver the alert, `last_attempt` holds its time.
 
 ## Examples
 
@@ -453,7 +491,14 @@ check_disk() {
         # Critical: immediate alert (bypass grace period)
         sa_register_event "CRITICAL_SERVICE_DOWN" "disk_${mount}" \
             "CRITICAL: ${mount} at ${usage}%"
-    elif [[ $usage -ge $warn_threshold ]]; then
+        return
+    fi
+    # Each event type needs its own recovery, otherwise it counts as reported
+    # and does not alert again
+    sa_register_recovery "CRITICAL_SERVICE_DOWN" "disk_${mount}" \
+        "${mount} below ${crit_threshold}%: ${usage}%"
+
+    if [[ $usage -ge $warn_threshold ]]; then
         sa_register_event "disk_warning" "disk_${mount}" \
             "Warning: ${mount} at ${usage}%"
     else

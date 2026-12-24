@@ -23,7 +23,7 @@ export ALERT_WEBHOOK_URL="https://your-webhook-endpoint/TOKEN"
 | `04-device-detection.sh` | Device detection, architecture, conditional execution | logging.sh, device-detection.sh |
 | `05-error-handling.sh` | Error handlers, safe execution, recovery | logging.sh, error-handling.sh |
 | `06-monitoring-script.sh` | Complete monitoring script | All libraries |
-| `07-self-healing-daemon.sh` | Crash-resilient supervise loop: backoff, lock, precondition gate, alerting | retry.sh, logging.sh, secure-file-utils.sh, alerts.sh |
+| `07-self-healing-daemon.sh` | Crash-resilient supervise loop: backoff, lock, precondition gate, alerting | retry.sh, logging.sh, alerts.sh |
 
 ## Running Examples
 

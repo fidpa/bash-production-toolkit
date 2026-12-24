@@ -1,4 +1,4 @@
-# Path Calculator Library (v1.0.1)
+# Path Calculator Library (v1.1.0)
 
 Utilities for relative path calculation, path validation, and markdown-aware path operations. Useful for documentation tools, link validators, and build systems.
 
@@ -177,15 +177,17 @@ calculate_path_depth "docs/how-to/network/setup.md"
 relative=$(to_project_relative "/absolute/path" [project_root])
 ```
 
-Convert absolute path to project-relative.
+Convert a path to project-relative. A relative path is resolved against the current directory, `.` and `..` are resolved, symlinks are kept.
 
 **Parameters:**
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| path | (required) | Absolute path to convert |
+| path | (required) | Path to convert |
 | project_root | (auto-detected) | Project root directory |
 
 **Auto-detection:** Searches upward for `.git` directory.
+
+**Returns:** 0 and the path, or 1 with an error if there is no project root or the path lies outside of it (also by way of `..`).
 
 **Example:**
 ```bash
@@ -239,7 +241,7 @@ is_docs_path "manual/guide.md" "manual"  # Returns 0 (true)
 
 All diagnostics go through two internal helpers, `pc_log_error` and `pc_log_debug`, which are always defined. Their output always goes to stderr.
 
-On load, the library sources `logging.sh` itself from `../foundation/logging.sh` relative to its own location (the toolkit layout), unless `PC_DISABLE_LOGGING` is set. If `log_error` and `log_debug` are then defined (loaded this way or sourced by the caller before), the helpers delegate to them:
+On load, the library sources `logging.sh` itself from `../foundation/logging.sh` relative to its own location (the toolkit layout), unless `PC_DISABLE_LOGGING` is set or your script already has its own `log_*` functions. If `log_error` and `log_debug` are then defined (loaded this way or sourced by the caller before), the helpers delegate to them:
 
 | Mode | Errors | Debug output |
 |------|--------|--------------|
@@ -473,7 +475,7 @@ Uses `realpath -m` for path resolution:
 - Resolves symlinks
 - Normalizes `.` and `..`
 
-`calculate_relative_path` also uses `realpath --relative-to`. Both options are GNU coreutils extensions; the BSD `realpath` shipped with macOS does not support them. On macOS install GNU coreutils and put its `realpath` first in `PATH`.
+`calculate_relative_path` also uses `realpath --relative-to`, `to_project_relative` uses `realpath -ms`. These options are GNU coreutils extensions; the BSD `realpath` shipped with macOS does not support them. On macOS install GNU coreutils and put its `realpath` first in `PATH`.
 
 ### Depth Calculation
 

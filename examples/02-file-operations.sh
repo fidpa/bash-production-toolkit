@@ -48,7 +48,7 @@ echo ""
 
 # Path validation
 log_info "Validating paths..."
-if sfu_validate_path "${DEMO_DIR}/hello.txt"; then
+if sfu_validate_path "${DEMO_DIR}/hello.txt" "$DEMO_DIR"; then
     echo "Path is valid"
 fi
 

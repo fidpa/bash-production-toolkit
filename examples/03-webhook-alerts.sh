@@ -43,7 +43,7 @@ if [[ -z "${ALERT_WEBHOOK_URL:-}" ]]; then
     echo "Supported webhook formats:"
     echo "  Mattermost: https://your-mm.example.com/hooks/TOKEN"
     echo "  Slack:      https://hooks.slack.com/services/T/B/TOKEN"
-    echo "  Discord:    https://discord.com/api/webhooks/ID/TOKEN"
+    echo "  Discord:    https://discord.com/api/webhooks/ID/TOKEN/slack"
     exit 1
 fi
 

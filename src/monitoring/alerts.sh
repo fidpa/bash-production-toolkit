@@ -4,7 +4,26 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Alerts Library
-# Version: 2.1.0 (Updated: 03.10.2026)
+# Version: 2.2.0 (Updated: 24.12.2026)
+# Changelog v2.2.0 (24.12.2026): Suppressed alerts are visible
+#   - ALERT_OUTCOME tells whether send_alert() sent, suppressed or failed;
+#     the return value stays 0 for a suppressed alert
+#   - send_alert() takes a fifth argument rate_key, so that several
+#     instances of one alert type do not silence each other
+#   - FIX: send_recovery_alert() has one cooldown per identifier
+#   - FIX: A STATE_DIR that cannot be written is reported on every send. Without
+#     it there is no rate limit, and nothing said so
+#   - FIX: The script's own log_* functions are kept; fallbacks write to stderr
+#   - SECURITY: The webhook URL (which contains the token) and the message are no
+#     longer curl arguments, where any local user could read them
+#   - FIX: Retries end after 30 seconds. A webhook answering 429 or 503 decided
+#     with Retry-After how long the calling script stood still
+#   - FIX: A message over 128 KB was sent as an empty request and counted as
+#     delivered if the webhook accepted that
+#   - FIX: A long rate key no longer makes a file name that cannot be written
+#   - FIX: Rate keys that differ only in characters not allowed in a file name
+#     (/var and var) no longer share a cooldown
+#   - Under systemd, STATE_DIR defaults to the StateDirectory of the unit
 # Changelog v2.1.0 (03.10.2026): Delivery measured by HTTP status
 #   - FIX: Delivery success is judged by the HTTP status, not by curl's exit
 #     code. curl exits 0 on HTTP 4xx/5xx, so a webhook that rejected every
@@ -56,8 +75,9 @@
 # Supported webhook formats (Slack-compatible JSON):
 #   - Mattermost: https://your-mm/hooks/TOKEN
 #   - Slack:      https://hooks.slack.com/services/T/B/TOKEN
-#   - Discord:    https://discord.com/api/webhooks/ID/TOKEN
-#   - Custom:     Any endpoint accepting {"text": "..."}
+#   - Discord:    https://discord.com/api/webhooks/ID/TOKEN/slack
+#                 (without /slack Discord rejects this format)
+#   - Custom:    Any endpoint accepting {"text": "..."}
 #
 # Dependencies:
 #   - logging.sh (optional, falls back to echo)
@@ -69,7 +89,8 @@
 #   ALERT_WEBHOOK_CACERT     - Path to CA cert for self-signed TLS (optional)
 #   ALERTS_PREFIX            - Message prefix (default: [System])
 #   RATE_LIMIT_SECONDS       - Cooldown between same alerts (default: 1800)
-#   STATE_DIR                - Directory for state files (default: /var/lib/alerts)
+#   STATE_DIR                - Directory for state files (default: the unit's
+#                              StateDirectory under systemd, else /var/lib/alerts)
 #   ENABLE_RECOVERY_ALERTS   - Send recovery notifications (default: true)
 
 # ============================================================================
@@ -85,19 +106,17 @@ readonly MONITORING_ALERTS_LOADED=1
 
 _ALERTS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Try to load logging.sh
+# Try to load logging.sh (loads nothing if the caller has its own log_* functions)
 if [[ -f "${_ALERTS_LIB_DIR}/../foundation/logging.sh" ]]; then
     # shellcheck source=../foundation/logging.sh
-    source "${_ALERTS_LIB_DIR}/../foundation/logging.sh" 2>/dev/null || true
+    _LOGGING_AS_DEPENDENCY=true source "${_ALERTS_LIB_DIR}/../foundation/logging.sh" 2>/dev/null || true
 fi
 
-# Fallback logging if not available
-if ! declare -F log_info >/dev/null 2>&1; then
-    log_info()  { echo "[INFO] $*"; }
-    log_error() { echo "[ERROR] $*" >&2; }
-    log_debug() { [[ "${DEBUG:-false}" == "true" ]] && echo "[DEBUG] $*"; }
-    log_warning()  { echo "[WARNING] $*" >&2; }
-fi
+# Fallback for each function that neither the caller nor logging.sh provides
+declare -F log_info >/dev/null    || log_info()    { echo "[INFO] $*" >&2; }
+declare -F log_error >/dev/null   || log_error()   { echo "[ERROR] $*" >&2; }
+declare -F log_warning >/dev/null || log_warning() { echo "[WARNING] $*" >&2; }
+declare -F log_debug >/dev/null   || log_debug()   { [[ "${DEBUG:-false}" != "true" ]] || echo "[DEBUG] $*" >&2; }
 
 # Try to load secure-file-utils.sh
 if [[ -f "${_ALERTS_LIB_DIR}/../foundation/secure-file-utils.sh" ]]; then
@@ -111,8 +130,16 @@ fi
 
 : "${ALERTS_PREFIX:=[System]}"
 : "${RATE_LIMIT_SECONDS:=1800}"
+# systemd sets STATE_DIRECTORY for units with StateDirectory=, several entries
+# separated by colons
+_ALERTS_SYSTEMD_DIR="${STATE_DIRECTORY:-}"
+: "${STATE_DIR:=${_ALERTS_SYSTEMD_DIR%%:*}}"
 : "${STATE_DIR:=/var/lib/alerts}"
 : "${ENABLE_RECOVERY_ALERTS:=true}"
+
+# What the last send_alert() call did: sent, suppressed (rate limit) or failed.
+# Its return value is 0 for sent and suppressed alike.
+ALERT_OUTCOME=""
 
 # Ensure state directory exists
 mkdir -p "${STATE_DIR}" 2>/dev/null || true
@@ -171,6 +198,13 @@ _derive_severity() {
 _rate_limit_file() {
     local safe_type
     safe_type=$(_sanitize_alert_id "$1")
+    if [[ "$safe_type" != "$1" || ${#safe_type} -gt 200 ]]; then
+        # Characters were dropped, or the name is too long for a file (255
+        # bytes): a checksum keeps "/var" and "var" apart
+        local checksum
+        checksum=$(printf '%s' "$1" | cksum)
+        safe_type="${safe_type:0:200}-${checksum%% *}"
+    fi
     printf '%s' "${STATE_DIR}/.last_alert_${safe_type}"
 }
 
@@ -196,7 +230,12 @@ _check_and_update_rate_limit() {
     fi
 
     # Update timestamp atomically before sending (minimizes race window)
-    _alerts_write_file "$now" "$rate_file"
+    # Without a writable STATE_DIR the alert still goes out: one too many is
+    # better than one that is missing. Try the write instead of testing for -w:
+    # sfu_write_file can write to a directory of root through sudo
+    if ! _alerts_write_file "$now" "$rate_file"; then
+        log_error "Cannot write to STATE_DIR ($STATE_DIR): rate limiting is off, $alert_type is sent on every call"
+    fi
     return 0
 }
 
@@ -220,11 +259,19 @@ _send_webhook_message() {
         log_error "ALERT_WEBHOOK_URL not configured - cannot send alert"
         return 1
     fi
+    if [[ "$ALERT_WEBHOOK_URL" == *$'\n'* ]]; then
+        log_error "ALERT_WEBHOOK_URL contains a line break - cannot send alert"
+        return 1
+    fi
 
-    # Build JSON payload (prefer jq for RFC 8259 compliance)
+    # Build JSON payload (prefer jq for RFC 8259 compliance). The text goes
+    # through stdin: one argument must not exceed 128 KB on Linux
     local json_payload
     if command -v jq &>/dev/null; then
-        json_payload=$(jq -n --arg text "$text" '{"text": $text}')
+        if ! json_payload=$(printf '%s' "$text" | jq -Rs '{"text": .}') || [[ -z "$json_payload" ]]; then
+            log_error "Cannot build the JSON payload - alert not sent"
+            return 1
+        fi
     else
         # Bash fallback: escape known special characters
         local escaped="${text//\\/\\\\}"
@@ -237,15 +284,22 @@ _send_webhook_message() {
         json_payload=$(printf '{"text": "%s"}' "$escaped")
     fi
 
+    # --max-time counts per attempt, and curl waits as long as a Retry-After
+    # header asks for: --retry-max-time limits the retries as a whole
     local curl_args=(
         -s -X POST
         -H "Content-Type: application/json"
-        -d "$json_payload"
+        --data-binary @-
         --max-time 10
         --retry 3
         --retry-delay 2
-        "$ALERT_WEBHOOK_URL"
+        --retry-max-time 30
     )
+
+    # The URL contains the token, and arguments are visible to every local user
+    # (ps). curl reads it from a config file instead, the payload from stdin
+    local quoted_url="${ALERT_WEBHOOK_URL//\\/\\\\}"
+    quoted_url="${quoted_url//\"/\\\"}"
 
     # Optional CA cert for self-signed TLS
     if [[ -n "${ALERT_WEBHOOK_CACERT:-}" ]] && [[ -f "${ALERT_WEBHOOK_CACERT}" ]]; then
@@ -260,7 +314,9 @@ _send_webhook_message() {
     # truncate the output file, which fails on /dev/null - curl then aborts
     # with exit 23 after the first attempt and prints no status at all.
     local response http_code
-    response=$(curl "${curl_args[@]}" -w '\n%{http_code}' 2>/dev/null) || response=$'\n000'
+    response=$(printf '%s' "$json_payload" |
+        curl "${curl_args[@]}" -w '\n%{http_code}' -K <(printf 'url = "%s"\n' "$quoted_url") 2>/dev/null) ||
+        response=$'\n000'
     http_code="${response##*$'\n'}"
 
     if [[ "$http_code" =~ ^2[0-9][0-9]$ ]]; then
@@ -280,7 +336,14 @@ _send_webhook_message() {
 
 # Send alert via generic webhook with rate limiting
 #
-# Usage: send_alert "alert_type" "message" ["emoji"] ["prefix"]
+# Usage: send_alert "alert_type" "message" ["emoji"] ["prefix"] ["rate_key"]
+#
+# rate_key names the cooldown the alert counts towards (default: alert_type).
+# Give each instance its own key when several share one alert_type, otherwise
+# the first one silences the others.
+#
+# Returns 0 if the alert was delivered or suppressed by the rate limit, 1 if it
+# failed. ALERT_OUTCOME tells them apart: sent, suppressed or failed.
 #
 # alert_type determines severity automatically:
 #   *_FAILED, *_ERROR, *_FAILURE → error (🟠)
@@ -293,13 +356,14 @@ _send_webhook_message() {
 #   ALERT_WEBHOOK_URL  - Webhook endpoint (required)
 #   ALERTS_PREFIX      - Message prefix (default: [System])
 #   RATE_LIMIT_SECONDS - Cooldown in seconds (default: 1800)
-#   STATE_DIR          - State directory (default: /var/lib/alerts)
+#   STATE_DIR          - State directory (see file header)
 #
 send_alert() {
     local alert_type="$1"
     local message="$2"
     local emoji="${3:-}"
     local prefix="${4:-${ALERTS_PREFIX}}"
+    local rate_key="${5:-$alert_type}"
 
     # Auto-derive severity and emoji if not provided
     local severity
@@ -316,8 +380,9 @@ send_alert() {
     fi
 
     # Check and update rate limit atomically
-    if ! _check_and_update_rate_limit "$alert_type"; then
-        return 0  # Silently skip (rate limited)
+    if ! _check_and_update_rate_limit "$rate_key"; then
+        ALERT_OUTCOME="suppressed"
+        return 0
     fi
 
     # Build message
@@ -328,14 +393,19 @@ send_alert() {
         full_message="${emoji} ${message}"
     fi
 
-    # Send
-    if _send_webhook_message "$full_message"; then
-        log_info "Alert sent: $alert_type (severity: $severity)"
+    # Send. In a subshell: a log_error of the script that exits must not get
+    # past the release of the rate-limit slot below
+    if (_send_webhook_message "$full_message"); then
+        # shellcheck disable=SC2034  # Read by callers
+        ALERT_OUTCOME="sent"
+        log_info "Alert sent: $rate_key (severity: $severity)"
         return 0
     else
-        log_error "Failed to send alert: $alert_type"
+        # shellcheck disable=SC2034  # Read by callers
+        ALERT_OUTCOME="failed"
         # Not delivered: give the rate-limit slot back so the next call retries
-        _release_rate_limit "$alert_type"
+        _release_rate_limit "$rate_key"
+        log_error "Failed to send alert: $rate_key"
         return 1
     fi
 }
@@ -365,7 +435,7 @@ send_recovery_alert() {
         rm -f "$state_file" 2>/dev/null
 
         # Send recovery notification with RECOVERED suffix for auto-severity
-        send_alert "${alert_type}_RECOVERED" "$message" "✅" "[Recovery]"
+        send_alert "${alert_type}_RECOVERED" "$message" "✅" "[Recovery]" "${alert_type}_RECOVERED_${identifier}"
         return $?
     fi
 
@@ -378,11 +448,8 @@ send_recovery_alert() {
 #
 clear_rate_limit() {
     local alert_type="$1"
-    local safe_type
-    safe_type=$(_sanitize_alert_id "$alert_type")
-    local rate_file="${STATE_DIR}/.last_alert_${safe_type}"
 
-    rm -f "$rate_file" 2>/dev/null
+    _release_rate_limit "$alert_type"
     log_debug "Rate limit cleared: $alert_type"
 }
 
@@ -391,14 +458,14 @@ clear_rate_limit() {
 # ============================================================================
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    echo "Alerts Library v2.1.0"
+    echo "Alerts Library v2.2.0"
     echo ""
     echo "Required environment variables:"
     echo "  ALERT_WEBHOOK_URL - Slack-compatible webhook URL"
     echo "    Examples:"
     echo "      Mattermost: https://your-mm.example.com/hooks/TOKEN"
     echo "      Slack:      https://hooks.slack.com/services/T/B/TOKEN"
-    echo "      Discord:    https://discord.com/api/webhooks/ID/TOKEN"
+    echo "      Discord:    https://discord.com/api/webhooks/ID/TOKEN/slack"
     echo ""
     echo "Optional configuration:"
     echo "  ALERT_WEBHOOK_CACERT   = ${ALERT_WEBHOOK_CACERT:-<not set>}"
@@ -408,7 +475,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     echo "  ENABLE_RECOVERY_ALERTS = ${ENABLE_RECOVERY_ALERTS}"
     echo ""
     echo "Available functions:"
-    echo "  - send_alert(type, message, [emoji], [prefix])"
+    echo "  - send_alert(type, message, [emoji], [prefix], [rate_key])"
     echo "  - send_recovery_alert(type, identifier, [message])"
     echo "  - clear_rate_limit(type)"
     echo ""

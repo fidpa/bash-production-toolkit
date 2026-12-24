@@ -1,4 +1,4 @@
-# Retry & Backoff Library (v1.0.0)
+# Retry & Backoff Library (v1.1.0)
 
 Resilient retry primitives for unreliable operations: exponential backoff with optional jitter, and a bounded retry wrapper around an arbitrary command. Useful for network calls, service reconnect loops, and flaky commands.
 
@@ -110,18 +110,13 @@ export RETRY_BASE_DELAY=5 RETRY_MAX_DELAY=300 RETRY_JITTER=10
 
 ### Logging Integration
 
-If `logging.sh` is sourced (and `RETRY_DISABLE_LOGGING` is unset), the library uses `log_info` / `log_warning` from it. Otherwise minimal fallback functions are provided:
+The library logs through `log_info` and `log_warning`:
 
-```bash
-# With logging.sh
-source /path/to/logging.sh
-source /path/to/retry.sh
-# Uses log_info, log_warning from logging.sh
+- If your script already has `log_*` functions, its own or those of `simple-logging.sh`, they are used
+- Otherwise the library loads `logging.sh` from the toolkit itself, unless `RETRY_DISABLE_LOGGING` is set
+- A function that is still missing is replaced by a plain `echo` to stderr
 
-# Without logging.sh (or RETRY_DISABLE_LOGGING=1)
-source /path/to/retry.sh
-# Uses plain echo fallbacks
-```
+With `logging.sh` or the fallbacks, stdout carries only the output of the retried command.
 
 ## Why Jitter?
 
@@ -207,6 +202,25 @@ short-circuits as soon as the cap is reached.
 `retry_with_backoff` captures the command's exit code directly rather than via
 `if cmd; then`. A failing `if` condition with no `else` resets `$?` to `0` in
 Bash, which would otherwise mask the real failure code.
+
+### Callers with `set -e`
+
+A failing attempt does not end a script that runs with `set -e`; the command is
+retried as usual. Once all attempts have failed, `retry_with_backoff` returns the
+command's exit code, and `set -e` then ends the script unless the call is part of
+an `if` or `||`.
+
+Bash ignores `set -e` inside the command while it is being retried. This matters
+for shell functions: a failing step in the middle does not stop the function, and
+its last command decides the result. Return errors explicitly:
+
+```bash
+fetch_and_unpack() {
+    curl -fsS -o /tmp/data.tar.gz "https://example.com/data.tar.gz" || return
+    tar -xzf /tmp/data.tar.gz -C /srv/data
+}
+retry_with_backoff 5 fetch_and_unpack
+```
 
 ## See Also
 

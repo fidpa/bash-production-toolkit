@@ -7,6 +7,214 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-24: Alerts that arrive, safer file writes, and libraries that leave the calling script alone
+
+Alerts got lost, a file write could be hijacked by another local user, and sourcing a
+library could change how the calling script behaves. Three fixes make calls fail that used
+to report success, so this is a major release; the upgrade notes at the end of this section
+list what a consumer has to do.
+
+### Security
+
+- **`secure-file-utils.sh` v2.0.0 no longer trusts a temp directory that someone else
+  created (CWE-379).** Files were written through `/tmp/bash-toolkit-secure-<user>`, and an
+  existing directory of that name was used without checking its owner. Another local user
+  could create it first and replace the content of any file written through the library,
+  including files written by root, while the call returned 0. The temp file now lies next
+  to the target. The directory under `/tmp` is only used for `sudo mv`, and only if it
+  belongs to the caller. All versions before this one are affected, unless
+  `STATE_DIRECTORY` or a private `TMPDIR` is set.
+- **Breaking:** **`on_device` and `not_on_device` in `device-detection.sh` v2.0.0 pass
+  their arguments on unchanged (CWE-95).** They joined them to one string and gave it to
+  `eval`, so a file name with a space became two, and a value like `$(...)` was executed.
+- **`alerts.sh` v2.2.0 keeps the webhook URL out of the process list (CWE-214).** The URL
+  contains the token of the channel. It was an argument of `curl`, together with the
+  message, and every local user could read both while an alert was being sent. If other
+  people have accounts on the machine, create a new webhook.
+- **Text after a line break no longer passes for a log entry of its own (CWE-117).** In the
+  log file, `logging.sh` v3.1.0 and `simple-logging.sh` v1.2.1 put timestamp and level on
+  every line of a message.
+- **The release workflow gives its write token to no third-party action.** GitHub actions
+  are pinned to a commit, and a release is only published after the checks have passed on
+  the tagged commit.
+
+### Changed
+
+- **Breaking:** **`check_backup_target` in `backup-safety.sh` v2.0.0 refuses a target on
+  the root partition.** It printed a warning and returned 0, although the README said
+  "refuses". An unmounted drive outside `/mnt` therefore filled the root partition, the
+  very accident the library was written against. No directory is created for a refused
+  target. `BACKUP_ALLOW_ROOT=true` restores the old behavior.
+- **Breaking:** **Writing with sudo keeps the owner and mode of an existing file.** Where
+  the target directory is not writable, `secure-file-utils.sh` v2.0.0 runs `sudo chown`
+  before `sudo mv`. A `root:root 644` file became `caller:caller 600` before, unreadable
+  for other services, and the call returned 0. If the owner cannot be kept, the call
+  returns 1 and the file stays as it is.
+- **Each identifier has its own cooldown in `smart-alerts.sh` v2.3.0**, for critical events
+  and recovery messages, and in `send_recovery_alert`. The second critical service to fail
+  within `RATE_LIMIT_SECONDS` was never reported, so expect more alerts than before.
+- **The script's own functions survive sourcing.** `logging.sh` v3.1.0 defines `log`,
+  `info`, `notice`, `warn`, `warning`, `error`, `debug`, `critical`, `success` and `failure`
+  only if the script has no function of that name; an `error()` that ends the script used
+  to be replaced by one that does not. `retry.sh`, `alerts.sh`, `smart-alerts.sh` and
+  `path-calculator.sh` no longer load `logging.sh` over existing `log_*` functions, so a
+  script that uses `simple-logging.sh` keeps its log file.
+- **Breaking:** **`logging.sh` v3.1.0 never writes a log file with sudo.** It started
+  `sudo mv` for every line if the file was not writable, and hid the result. It now reports
+  an unwritable file once and goes on. With `LOG_TO_STDOUT=false` the lines go to stderr;
+  they used to disappear. A device or pipe as `LOG_FILE`, such as `/dev/null`, is written to
+  directly; as root, the file used to take its place.
+- **`alerts.sh` and `smart-alerts.sh` use the `StateDirectory=` of a systemd unit** if
+  `STATE_DIR` or `SMART_ALERT_STATE_DIR` is not set, as `docs/ARCHITECTURE.md` said. A unit
+  with `User=` could not write to `/var/lib/alerts`, so it had no rate limit and lost its
+  events.
+- **A hostname like `api01` or `pipeline` is no longer a Raspberry Pi** for
+  `detect_device`. `pi`, `rpi` or `raspi` must be a word of the hostname (`pi4`, `my-pi`),
+  or the hardware must be one (`homepi`).
+
+### Added
+
+- **`send_alert` in `alerts.sh` v2.2.0 sets `ALERT_OUTCOME`** to `sent`, `suppressed` or
+  `failed`. Its return value stays 0 for an alert that the rate limit suppressed. A fifth
+  argument, `rate_key`, gives instances of one alert type separate cooldowns.
+- **`SMART_ALERT_RETRY_INTERVAL`** (default `300`) is the pause between two attempts to
+  deliver the same alert, because one attempt can block for up to 40 seconds.
+- **Unit tests for eight more libraries**, and a test that the functions named in
+  `src/*/README.md` exist.
+
+### Fixed
+
+- **`smart-alerts.sh` v2.3.0 marks an event as alerted only once its alert was delivered.**
+  A failed or suppressed alert counted as reported and never arrived, even with the webhook
+  back and the outage still going on. The event now stays pending and is retried.
+  `sa_cleanup_old_events` keeps it for up to 7 days instead of dropping it after the quiet
+  period.
+- **Smart alerts have the severity of their event type.** `SERVICE_DOWN` was sent as info
+  instead of critical, because the identifier was appended to the type.
+- **An unusable state directory is reported.** Without one, events disappeared while every
+  function returned 0. `sa_init`, `sa_register_event`, `sa_check_pending_alerts` and
+  `sa_cleanup_old_events` return 1 now, and the log contains the lost event; a critical one
+  is sent anyway. `alerts.sh` logs that its rate limit is off.
+- **A webhook can no longer hold up the calling script.** `curl` waits as long as a 429 or 503
+  answer asks for with `Retry-After`, three times. Retries end after 30 seconds now.
+- **A message over 128 KB is delivered.** It was sent as an empty request, and counted as
+  delivered if the webhook accepted that.
+- **Different events no longer share a state file in `smart-alerts.sh`.** `disk` with `/var`
+  and `disk` with `var` had one, as had `a` with `b_c` and `a_b` with `c`. The second event was
+  never reported, and its recovery cleared the first. Cooldowns in `alerts.sh` are kept apart
+  in the same way. A very long identifier no longer makes a file name that cannot be written.
+- **An unreadable event file no longer leads to alerts without text.** After a full disk, an
+  empty file sent them again and again, and the event itself was never reported. The next
+  registration replaces it.
+- **The documented Discord URL works.** It lacked `/slack` at the end, without which Discord
+  rejects every message.
+- **`check_backup_target` accepts a drive that is mounted deeper than the first level**, such
+  as `/mnt/nas/backup`, and `pre_backup_checks` works without a minimum under `set -u`.
+- **`LOG_FORMAT=compact` writes the log file** with `LOG_TO_FILE=true`, and
+  **`LOG_FORMAT=json` creates its directory.** Both wrote nothing, without a message.
+- **JSON log lines are always valid.** Control characters, such as color codes, are escaped,
+  and `log_info_structured`, `log_notice_structured` and `log_error_structured` write JSON too.
+- **`LOG_ROTATE_SIZE` accepts `10m`, `10MB` and `10MiB`** besides `10M`. These values turned
+  rotation off; a value that is not a size is logged as an error now.
+- **`to_project_relative` in `path-calculator.sh` v1.1.0 no longer loops forever on a relative
+  path** outside a repository, and refuses a path that leaves the project through `..`.
+- **`sfu_validate_path` accepts paths below the base `/`.** It refused every path there, and
+  `/` was the default. A call without a base still fails, but says why.
+- **Two instances of one script no longer delete each other's temp files** with
+  `sfu_setup_wd_protection`; the write of the other one failed.
+- **`STATE_DIRECTORY` with several entries works.** Every write that needed the temp directory
+  failed.
+- **`detect_device` works after `unset _DETECTED_DEVICE` under `set -u`**, and errors of `yq`
+  in the device config are shown.
+- **Example 07 cannot be started twice.** A refused second start deleted the lock of the
+  running instance, so the third one ran next to it. A symbolic link as lock file is refused.
+- **The documentation matches the code:** `src/utilities/README.md` listed eleven functions
+  that do not exist, the system-wide installation in `docs/SETUP.md` was unreadable for normal
+  users, the YAML device map had the wrong structure, and the examples for a Docker deployment
+  and a disk monitor hid failures. The pages now also say that nothing rotates on its own,
+  that the error handlers act and do not only diagnose, and that `toolkit.env` has to be
+  loaded in the script itself.
+- **Replacing a file is atomic wherever the target directory is writable.** With the target
+  on another filesystem than `/tmp`, `mv` copied: readers saw missing or partial files, and a
+  full disk destroyed the old content. A write through `sudo` still goes through `/tmp`.
+- **`PID` is no longer read-only after sourcing `secure-file-utils.sh`** or anything that
+  loads it. `PID=$!` failed, and `kill "$PID"` hit the script itself. `SCRIPT_NAME`,
+  `SCRIPT_PATH` and `SCRIPT_DIR` stay writable, too.
+- **An own file in a directory that is not writable goes through sudo**, as documented.
+  `sfu_write_file` always failed there.
+- **A directory as target is refused.** The content ended up in it under a random name, and
+  the call returned 0.
+- **`rotate_log` deletes only files it rotated itself.** It also deleted other files named
+  `NAME.*`, including those in subdirectories and sometimes the log it had just rotated.
+- **JSON log fields keep values with spaces.** `reason=No space left` became
+  `"reason":"No"`.
+- **Scripts with `set -e` survive three more calls:** `retry_with_backoff` in `retry.sh`
+  v1.1.0 after a failing attempt (it now retries), `check_backup_target` after passed
+  checks, and `log_info` with a log directory that cannot be created. Bash ignores `set -e`
+  inside a retried command, so a function passed to `retry_with_backoff` must return its
+  errors itself; see `docs/utilities/RETRY.md`.
+- **`register_device` takes effect.** `detect_device` never looked at the registered
+  patterns.
+- **`handle_docker_error` in `error-handling.sh` v1.1.1 leaves a container in state
+  `created` alone.** It removed it, along with its start parameters.
+- **`is_on_root_partition` no longer loops forever** on a relative path that does not exist.
+- **Fallback log functions write to stderr.** "Command succeeded after ..." from `retry.sh`
+  ended up in the captured output of the command.
+
+### Upgrade notes
+
+**device-detection.sh:** pass a command and its arguments, not a string. A string fails with
+"command not found".
+
+```bash
+# Before (v1.0.0): one string, evaluated
+on_device "server" "docker compose pull && docker compose up -d"
+
+# After (v2.0.0): command and arguments, or the name of a function
+on_device "server" systemctl restart nginx
+update_stack() { docker compose pull && docker compose up -d; }
+on_device "server" update_stack
+```
+
+If you call `register_device`, `detect_device` now returns your device names.
+
+**backup-safety.sh:** if you back up to the root partition on purpose, set
+`BACKUP_ALLOW_ROOT=true`. The default `BACKUP_BASE_DIR=/opt/backups` is on the root partition
+on many systems.
+
+**secure-file-utils.sh:** scripts that write with sudo need a sudoers rule for `chown` besides
+the one for `mv`; `docs/foundation/SECURE_FILE_UTILS.md` has both. Watchers on a target
+directory see a `.sfu.*` file for a moment. Delete leftover `/tmp/bash-toolkit-secure-*`
+directories that do not belong to the user in their name.
+
+**alerts.sh and smart-alerts.sh:**
+
+- `clear_rate_limit "<type>_CRITICAL"` no longer matches a critical smart alert. The key is
+  `<type>_CRITICAL_<identifier>`.
+- `sa_*` functions can return 1. A script with `set -e` and an unusable state directory ends
+  there; use `|| true` if it should go on.
+- `smart-alerts.sh` needs a state directory that the calling user can write. A directory of
+  root counts as unusable, even with passwordless `sudo`.
+- The libraries report through your `log_*` functions if you have them. They have to return;
+  one that exits ends the script from inside the library.
+- In a systemd unit with `StateDirectory=`, the state moves there once, unless `STATE_DIR` and
+  `SMART_ALERT_STATE_DIR` are set. A cooldown or an open event is forgotten, so one alert can
+  arrive twice. To stay where you are, set both variables to the old directories.
+- If you used `config/toolkit.env.example`: it no longer sets the two variables.
+
+**logging.sh:**
+
+- If a normal user logs to `/var/log`, create the file once and change its owner. `sudo` is no
+  longer used for it.
+- Programs that read the log file see timestamp and level on every line of a multi-line
+  message.
+- If your script defines `log()` or `error()` before sourcing and relied on the library
+  replacing it, remove your function.
+- With `LOG_FORMAT=json`, pass each field as its own argument. `log_info "msg" "A=1 B=2"`
+  is one field `A` with the value `1 B=2` now, not two.
+- Files next to the log that logrotate created (`app.log.1`) are no longer counted or deleted
+  by `rotate_log`.
+
 ## [3.0.0] - 2026-10-03: Logs reach the journal with their priority, and no library evaluates caller strings
 
 Under systemd, every line `logging.sh` wrote reached the journal at priority info, because
@@ -650,7 +858,8 @@ documentation and a linting pipeline.
 - A CI pipeline running ShellCheck over the libraries
   (`.github/workflows/lint.yml`).
 
-[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.9...v3.0.0
 [2.4.9]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.8...v2.4.9
 [2.4.8]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.7...v2.4.8

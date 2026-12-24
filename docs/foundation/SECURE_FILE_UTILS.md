@@ -1,4 +1,4 @@
-# Secure File Utilities (v1.2.0)
+# Secure File Utilities (v2.0.0)
 
 Atomic file operations library preventing race conditions, partial writes, and security issues.
 
@@ -42,7 +42,7 @@ Atomic operations prevent this:
 sfu_write_file "$config" "/etc/myapp/config.txt"
 ```
 
-For complete writes (`sfu_write_file`, `sfu_heredoc` in write mode) the library uses: `mktemp` → write → `chmod` → `mv` (atomic on POSIX filesystems). Appends work differently, see [sfu_append_file](#sfu_append_file).
+For complete writes (`sfu_write_file`, `sfu_heredoc` in write mode) the library uses: a new temp file next to the target → write → `chmod` → `mv`. The temp file is on the target's filesystem, so the `mv` is an atomic rename. Appends work differently, see [sfu_append_file](#sfu_append_file).
 
 ## API Reference
 
@@ -54,14 +54,16 @@ sfu_write_file "content" "/path/to/target" [permissions]
 
 Write content to a file atomically. The content is written exactly as given (`printf '%s'`), **without a trailing newline**. Formats that require one, such as the Prometheus textfile collector (node_exporter rejects such a file with "unexpected end of input stream"), need it passed explicitly as `$'\n'`.
 
-If neither the target directory nor the target is writable, the final move runs as `sudo mv` (non-interactive callers need a matching sudoers rule).
+A directory as target is refused.
+
+If the target directory is not writable, the final move runs as `sudo mv`, see [Writing with sudo](#writing-with-sudo).
 
 **Parameters:**
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | content | Yes | - | Content to write |
 | target | Yes | - | Target file path |
-| permissions | No | 600 | File permissions (octal) |
+| permissions | No | 600 | File permissions (octal). Written with sudo, an existing target keeps its mode unless this is given |
 
 **Returns:** 0 on success, 1 on error
 
@@ -92,7 +94,7 @@ When the caller can write the target itself (an existing writable regular file, 
 - Lines that a concurrent writer appends are not lost
 - Not atomic: a crash during the write can leave a partial last line
 
-Symlinks and targets the caller cannot write take the **copy-and-replace** path instead: the target is copied into a private temp file, the content is appended there, and the temp file is moved back with `mv`. `sudo mv` is used only when the target directory is not writable (non-interactive callers need a matching sudoers rule). On this path the target is replaced by a new regular file with mode 600 (a symlink is replaced, not followed). See [Append Process](#append-process).
+Symlinks and targets the caller cannot write take the **copy-and-replace** path instead: the target is copied into a private temp file, the content is appended there, and the temp file is moved back with `mv`. The target is replaced by a new regular file with mode 600 (a symlink is replaced, not followed). `sudo mv` is used only when the target directory is not writable; an existing target then keeps its owner and mode, see [Writing with sudo](#writing-with-sudo) and [Append Process](#append-process).
 
 **Parameters:**
 | Parameter | Required | Description |
@@ -169,7 +171,7 @@ EOF
 ### sfu_validate_path
 
 ```bash
-sfu_validate_path "/user/provided/path" [allowed_base]
+sfu_validate_path "/user/provided/path" "/allowed/base"
 ```
 
 Validate a path to prevent directory traversal attacks. Both paths are resolved with `realpath -m` (`..` and symlinks resolved, the path need not exist); the target passes if it equals the base or lies below it. A relative path is resolved against the current working directory, not against the base, so prefix user input with the base directory before validating.
@@ -178,11 +180,11 @@ Validate a path to prevent directory traversal attacks. Both paths are resolved 
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | path | Yes | - | Path to validate |
-| allowed_base | No | `/` | Restrict to this directory |
+| allowed_base | Yes | - | Restrict to this directory; `/` accepts every path |
 
-**Returns:** 0 if valid, 1 if invalid (outside the base, unresolvable, or `realpath` not installed)
+**Returns:** 0 if valid, 1 if invalid (outside the base, unresolvable, an argument missing, or `realpath` not installed)
 
-**Always pass `allowed_base`.** The default `/` does not mean "any absolute path": with base `/` every path except `/` itself is currently rejected.
+Without `allowed_base` there is nothing to check against. The call then fails with "Allowed base path is missing" instead of accepting the path.
 
 **Example:**
 ```bash
@@ -204,7 +206,7 @@ fi
 sfu_setup_wd_protection
 ```
 
-Save the current working directory and register `sfu_cleanup_wd_protection` on EXIT. On exit it restores the working directory and removes leftover temp files (see [Secure Temp Directory](#secure-temp-directory)). It also sets and exports `ORIGINAL_PWD` and `SCRIPT_DIR` as read-only variables. Call it once per script: a second call, or a script that has already made either variable read-only, fails with a "readonly variable" error.
+Save the current working directory and register `sfu_cleanup_wd_protection` on EXIT. On exit it restores the working directory and removes leftover temp files (see [Secure Temp Directory](#secure-temp-directory)). It also sets and exports `SCRIPT_DIR` and `ORIGINAL_PWD`; `ORIGINAL_PWD` is read-only. Call it once per script: a second call, or a script that has already made either variable read-only, fails with a "readonly variable" error.
 
 **Trap chaining:** An EXIT trap that is already set (your own, or the `LOG_PERFORMANCE` handler of `logging.sh`) is kept: the cleanup runs first, then the existing handler, which still sees the script's real exit status. A raw `trap ... EXIT` set **after** this call replaces the cleanup, so install your own EXIT handler before calling it.
 
@@ -236,19 +238,44 @@ Manually restore original working directory (usually called by trap).
 |----------|---------|-------------|
 | `STATE_DIRECTORY` | (unset) | systemd StateDirectory path |
 | `TMPDIR` | `/tmp` | Custom temp directory |
-| `SCRIPT_NAME` | basename of `$0` | Script name for temp file naming |
+| `SCRIPT_NAME` | basename of `$0` | Set for the logging libraries if the script has not set it; stays writable |
+
+### Temp Files
+
+The temp file of a write lies **next to the target**, as `.sfu.XXXXXXXXXX`. Only then is the final `mv` atomic, and a full disk leaves the old content untouched. The leading dot keeps it out of globs like `*.prom`; a program that watches the whole directory (inotify) sees it for a moment.
+
+Temp files exist only briefly: they are moved to the target, or removed when an operation fails. If a signal ends the script during a write, the file is removed **only if `sfu_setup_wd_protection` was called**. After a `kill -9` or a power failure, a `.sfu.*` file can stay behind and is safe to delete.
 
 ### Secure Temp Directory
 
-The library creates a secure temp directory:
+If the target directory is not writable, the temp file for `sudo mv` is created here instead:
 
 ```
-${STATE_DIRECTORY:-${TMPDIR:-/tmp}}/bash-toolkit-secure-${USER}/
+<parent>/bash-toolkit-secure-${USER}/
 ```
 
+- `<parent>` is `STATE_DIRECTORY` (the first entry, if systemd passes several), else `TMPDIR`, else `/tmp`
 - Permissions: 700 (owner only), created with `umask 077` scoped to a subshell
-- Temp files exist only briefly: they are moved to the target, or removed when an operation fails
-- Files left behind by a crash are removed on exit **only if `sfu_setup_wd_protection` was called**: files of the current script (`${SCRIPT_NAME}.*`), and in `/tmp` mode also any file older than 60 minutes. The directory itself is kept
+- It is used only if it is a real directory that belongs to the caller. Its name is predictable, so another user can create it first. In that case the library prints a warning and uses a random file name directly in the parent directory
+- With `sfu_setup_wd_protection`, files older than 60 minutes are removed on exit: leftovers of a crash. Younger ones can belong to another instance that is writing. The directory itself is kept
+
+### Writing with sudo
+
+If the target directory is not writable for the caller, `sfu_write_file` and `sfu_append_file` replace the target with `sudo mv`:
+
+- An existing target keeps its owner and group. The library sets them on the temp file with `sudo chown --reference` before the move (GNU coreutils)
+- It also keeps its mode, unless `sfu_write_file` or `sfu_heredoc` was given one
+- A new file belongs to the caller
+- If the owner cannot be kept, or the caller cannot look into the directory, the call returns 1 and the target stays untouched
+
+Non-interactive callers need sudoers rules for both commands:
+
+```
+myuser ALL=(root) NOPASSWD: /usr/bin/mv /tmp/bash-toolkit-secure-myuser/* /etc/myapp/config
+myuser ALL=(root) NOPASSWD: /usr/bin/chown --reference=/etc/myapp/config /tmp/bash-toolkit-secure-myuser/*
+```
+
+The wildcard `*` in sudoers also matches spaces and slashes. Rules like these are for accounts you trust, not a boundary against them.
 
 ## Common Errors
 
@@ -263,7 +290,11 @@ Errors are printed to stderr as `ERROR [script:function:line]: message`.
 | "Failed to append content to target 'X'" | In-place append failed (e.g. disk full) | Check free space and the file |
 | "Failed to copy existing file" | Copy-and-replace append could not read the target | Check read permissions |
 | "Failed to move temp file to target" | `mv` failed | Check the target and its filesystem |
-| "Failed to move temp file (sudo required)" | Target not writable and `sudo mv` failed | Add a sudoers rule or fix permissions |
+| "Failed to move temp file (sudo required)" | Target directory not writable and `sudo mv` failed | Add a sudoers rule or fix permissions |
+| "Failed to keep the owner of 'X' (sudo chown required)" | `sudo mv` would have changed the owner, and `sudo chown` failed | Add a sudoers rule for `chown`, see [Writing with sudo](#writing-with-sudo) |
+| "Cannot look into 'X' to check for an existing target" | No search permission (`x`) on the target directory | Fix the directory's permissions |
+| "Target 'X' is a directory" | The path names a directory | Pass the path of the file |
+| "'X' does not belong to this user, using 'Y'" (warning) | Someone else created the secure temp directory | Check who owns it; on a shared machine it can be an attack |
 
 ### Parameter Order Bug
 
@@ -397,23 +428,23 @@ When running under systemd with `StateDirectory=myapp`:
 StateDirectory=myapp
 ```
 
-The library automatically uses `/var/lib/myapp` for temp files:
+The library automatically puts its [secure temp directory](#secure-temp-directory) into `/var/lib/myapp`:
 
 ```bash
 # STATE_DIRECTORY is set by systemd
-# Temp files go to /var/lib/myapp/bash-toolkit-secure-root/
+# Temp files for sudo mv go to /var/lib/myapp/bash-toolkit-secure-<user>/
 ```
 
-This survives reboots. In StateDirectory mode there is no age-based cleanup; `sfu_cleanup_wd_protection` removes only the current script's leftover temp files.
+This survives reboots. `sfu_cleanup_wd_protection` removes leftover temp files there once they are older than 60 minutes.
 
 ## Technical Details
 
 ### Atomic Write Process
 
-1. Create temp file in secure directory (`mktemp`)
+1. Create temp file next to the target (random name, exclusive creation; written and chmodded through one descriptor, so swapping it for a symlink has no effect), or in the secure temp directory if the target directory is not writable
 2. Write content to temp file
 3. Set permissions (`chmod`)
-4. Move temp file to target (`mv` - atomic on POSIX; `sudo mv` if neither the directory nor the target is writable)
+4. Move temp file to target (`mv`, an atomic rename; [with sudo](#writing-with-sudo) if the directory is not writable, which is atomic only if both are on the same filesystem)
 
 Used by `sfu_write_file` and `sfu_heredoc` in write mode.
 
@@ -428,9 +459,9 @@ Used by `sfu_write_file` and `sfu_heredoc` in write mode.
 
 **Copy-and-replace** - symlinks and targets the caller cannot write:
 
-1. Create temp file in secure directory (`mktemp`)
+1. Create temp file as for an atomic write
 2. Copy the existing target into it (if it is a file), append `content` plus newline
-3. Move it to the target with `mv`, or `sudo mv` if the directory is not writable
+3. Move it to the target with `mv`, or [with sudo](#writing-with-sudo) if the directory is not writable
 4. The temp file is removed if any step fails
 
 Copy-and-replace rewrites the whole file and can drop lines that another writer appends between the copy and the move, which is why it is used only where an in-place append is not possible.
@@ -448,7 +479,7 @@ Atomic write:
 
 ### umask Handling
 
-The library never changes the caller's umask: there is no file-scope `umask`, so sourcing it leaves the umask of the script and its child processes untouched. `umask 077` is applied only inside subshells, when the secure temp directory is created and when an in-place append creates a new file. Temp files from `mktemp` are 600 anyway, and `sfu_write_file` sets the final mode explicitly with `chmod`.
+The library never changes the caller's umask: there is no file-scope `umask`, so sourcing it leaves the umask of the script and its child processes untouched. `umask 077` is applied only inside subshells, when the library creates a directory or a file, and `sfu_write_file` sets the final mode explicitly with `chmod`.
 
 ## See Also
 

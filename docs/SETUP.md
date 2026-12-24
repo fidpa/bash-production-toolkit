@@ -39,8 +39,8 @@ curl -O https://raw.githubusercontent.com/fidpa/bash-production-toolkit/main/src
 ```bash
 sudo mkdir -p /usr/local/lib/bash-production-toolkit
 sudo cp -r src/* /usr/local/lib/bash-production-toolkit/
-sudo chmod -R 644 /usr/local/lib/bash-production-toolkit/
-sudo chmod 755 /usr/local/lib/bash-production-toolkit/*/
+# Readable for everyone, writable for root only. X adds x to directories
+sudo chmod -R u=rwX,go=rX /usr/local/lib/bash-production-toolkit/
 ```
 
 ## Basic Usage
@@ -107,7 +107,7 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 | `LOG_FILE` | `${LOG_DIR}/script.log` | Log file, used only with `LOG_TO_FILE=true` |
 | `LOG_DIR` | `/var/log` | Log directory, used only with `LOG_TO_FILE=true` |
 | `LOG_PERFORMANCE` | `false` | Log a metrics line at exit; installs an EXIT trap, set it before sourcing |
-| `LOG_ROTATE_SIZE` | `10M` | Rotation threshold |
+| `LOG_ROTATE_SIZE` | `10M` | Size from which `check_log_rotation` rotates (`K`, `M`, `G`). Nothing rotates on its own, the script has to call it |
 | `LOG_ROTATE_COUNT` | `5` | Number of rotated logs to keep |
 
 ### Alerting (alerts.sh)
@@ -118,7 +118,7 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 | `ALERT_WEBHOOK_CACERT` | `<not set>` | CA cert path for self-signed TLS |
 | `ALERTS_PREFIX` | `[System]` | Message prefix |
 | `RATE_LIMIT_SECONDS` | `1800` | Cooldown between same alerts |
-| `STATE_DIR` | `/var/lib/alerts` | State file directory |
+| `STATE_DIR` | `/var/lib/alerts`, under systemd the unit's `StateDirectory=` | State file directory |
 | `ENABLE_RECOVERY_ALERTS` | `true` | Send recovery notifications |
 
 ### Smart Alerts (smart-alerts.sh)
@@ -129,7 +129,8 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 | `SMART_ALERT_RECOVERY_THRESHOLD` | `300` | Minimum downtime for recovery alert |
 | `SMART_ALERT_AGGREGATION_WINDOW` | `300` | Reserved; aggregation is not implemented and the value has no effect |
 | `SMART_ALERT_QUIET_PERIOD` | `3600` | Events not seen for this long are dropped by `sa_cleanup_old_events` |
-| `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts` | State directory |
+| `SMART_ALERT_RETRY_INTERVAL` | `300` | Seconds between two attempts to deliver the same alert |
+| `SMART_ALERT_STATE_DIR` | `/var/lib/smart-alerts`, under systemd `smart-alerts/` in the unit's `StateDirectory=` | State directory |
 | `SMART_ALERT_ENABLED` | `true` | Any other value makes the event functions return without acting |
 
 ### Device Detection (device-detection.sh)
@@ -154,6 +155,7 @@ send_alert "SYSTEM_TEST" "Hello from bash-production-toolkit!" "🧪"
 |----------|---------|-------------|
 | `BACKUP_BASE_DIR` | `/opt/backups` | Base directory for `get_backup_path` |
 | `BACKUP_MIN_FREE_GB` | `10` | Free space a backup target must have |
+| `BACKUP_ALLOW_ROOT` | `false` | `true` accepts a target on the root partition |
 
 ### Path Calculator (path-calculator.sh)
 
@@ -203,7 +205,9 @@ StateDirectory=alerts
 WantedBy=multi-user.target
 ```
 
-Using `StateDirectory=alerts` automatically creates `/var/lib/alerts` with correct permissions.
+systemd creates the directory named by `StateDirectory=` below `/var/lib`, with the unit's `User=` as
+owner. `alerts.sh` and `smart-alerts.sh` use it on their own, whatever its name is; with several
+entries they use the first one. `STATE_DIR` and `SMART_ALERT_STATE_DIR` take precedence.
 
 Under systemd, stderr is connected to the journal. `logging.sh` detects that and
 writes every line with its own priority, so `journalctl -u my-monitor -p warning`
@@ -246,7 +250,8 @@ STATE_DIR="/var/lib/alerts"
 SMART_ALERT_STATE_DIR="/var/lib/smart-alerts"
 ```
 
-Load in your scripts:
+Load it in each script, before the libraries. Loading it in an interactive shell does not reach the
+scripts you start from there, because the values are not exported:
 
 ```bash
 source /etc/bash-toolkit.conf

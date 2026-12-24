@@ -74,6 +74,40 @@ retry_with_backoff 3 always_fail_7
 assert_rc 7 "$?" "propagates command's exit code (7) after exhaustion"
 assert_eq 3 "$CALLS" "command called exactly max_attempts (3) times"
 
+echo "-- caller with set -e --"
+# Separate process: errexit must be active at the call itself, so the call may
+# not sit in an if/&&/|| context. Each attempt prints one "x" to stdout.
+run_with_errexit() {
+    "$BASH" -c '
+        set -e
+        source "$1"
+        calls=0
+        fail_until() { ((calls++)) || true; printf x; [[ "$calls" -ge "$1" ]] || return 7; }
+        retry_with_backoff 3 fail_until "$2"
+        printf " continued"
+    ' _ "${TOOLKIT}/utilities/retry.sh" "$1" 2>/dev/null
+}
+output=$(run_with_errexit 3)
+assert_rc 0 "$?" "set -e: returns 0 when command eventually succeeds"
+assert_eq "xxx continued" "$output" "set -e: 3 attempts, caller continues, no log line on stdout"
+output=$(run_with_errexit 99)
+assert_rc 7 "$?" "set -e: caller ends with command's exit code after exhaustion"
+assert_eq "xxx" "$output" "set -e: all 3 attempts used, caller does not continue"
+
+echo "-- the script's own log functions write to stdout --"
+# shellcheck disable=SC2016  # Expanded by the child
+output=$("$BASH" -c '
+    log_info() { echo "own $*"; }
+    log_warning() { echo "own $*"; }
+    source "$1"
+    RETRY_BASE_DELAY=0 RETRY_MAX_DELAY=0
+    calls=0
+    second_time() { ((calls++)) || true; [[ $calls -ge 2 ]] || return 1; echo BODY; }
+    body=$(retry_with_backoff 3 second_time)
+    printf "%s" "$body"
+' _ "${TOOLKIT}/utilities/retry.sh" 2>/dev/null)
+assert_eq "BODY" "$output" "the captured output holds no log line"
+
 echo "-- usage errors --"
 retry_with_backoff 0 true
 assert_rc 2 "$?" "rc 2 when max_attempts < 1"

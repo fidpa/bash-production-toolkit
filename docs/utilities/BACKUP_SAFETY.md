@@ -1,4 +1,4 @@
-# Backup Safety Library (v1.1.0)
+# Backup Safety Library (v2.0.0)
 
 ## Overview
 
@@ -7,7 +7,7 @@
 ## Key Features
 
 - **Mountpoint Validation**: Detects unmounted paths that would write to root
-- **Root Partition Detection**: Warns when backup targets are on root filesystem
+- **Root Partition Detection**: Refuses backup targets on the root filesystem
 - **Disk Space Checks**: Validates available space with large device plausibility
 - **Configurable**: Environment variables for customization
 
@@ -62,6 +62,15 @@ export BACKUP_MIN_FREE_GB=100           # Default: 10
 source backup-safety.sh
 ```
 
+`check_backup_target` refuses a target on the root partition. That includes the default
+`BACKUP_BASE_DIR`, unless `/opt` is a partition of its own. If you do want to back up there,
+for example on a machine with a single partition, set `BACKUP_ALLOW_ROOT=true`. It is read on
+every call, so it can be limited to one:
+
+```bash
+BACKUP_ALLOW_ROOT=true check_backup_target "/opt/backups/config" 1 || exit 1
+```
+
 ## API Reference
 
 ### check_backup_target
@@ -82,9 +91,9 @@ check_backup_target <path> [min_gb] [verbose]
 - `1` - Validation failed, DO NOT write
 
 **Checks performed:**
-1. Mountpoint validation (for `/mnt/*` paths)
-2. Root partition detection (warning only)
-3. Directory accessibility
+1. Mountpoint validation (for `/mnt/*` paths): the target or a directory above it, below `/mnt`, must be mounted, for example `/mnt/backup` or `/mnt/nas/backup`
+2. Root partition detection (refuses; only a warning with `BACKUP_ALLOW_ROOT=true`)
+3. Directory accessibility (created if missing, after the root partition check)
 4. Write permissions
 5. Disk space availability
 
@@ -99,7 +108,7 @@ check_backup_target "/mnt/backup/daily" 50 "true" || exit 1
 # Output:
 # === Pre-Backup Safety Checks ===
 # Check 1/4: Mountpoint validation (/mnt/backup)...
-#   ✓ Mounted
+#   ✓ Mounted at /mnt/backup
 # Check 2/4: Root partition detection...
 #   ✓ Not on root partition
 # Check 3/4: Directory accessibility...
@@ -166,7 +175,7 @@ fi
 
 ### require_not_on_root
 
-Strict check that fails if path is on root partition.
+Strict check that fails if path is on root partition, whatever `BACKUP_ALLOW_ROOT` says.
 
 ```bash
 require_not_on_root <path>

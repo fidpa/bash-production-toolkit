@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Path Calculator Library
-# Version: 1.0.1
+# Version: 1.1.0
 #
 # Purpose:
 #   Utilities for path manipulation in documentation and file management:
@@ -32,6 +32,11 @@
 #   rel=$(calculate_relative_path ...) never contain log lines.
 #
 # Changelog:
+#   v1.1.0 (2026-12-24): The script's own log_* functions are kept, not replaced
+#     by those of logging.sh; messages go through them
+#     - FIX: to_project_relative() resolves relative paths against the current
+#       directory; outside a repository they made it loop forever. Paths with ..
+#       that lead out of the project are refused
 #   v1.0.1 (2026-10-03): Bug fixes
 #     - FIX: pc_log_error()/pc_log_debug() were only defined when logging.sh was
 #       NOT found. With the toolkit layout logging.sh is always found, so every
@@ -53,7 +58,8 @@ readonly PATH_CALCULATOR_LOADED=true
 
 # Optional: Use logging.sh if available
 if [[ -f "${BASH_SOURCE[0]%/*}/../foundation/logging.sh" ]] && [[ -z "${PC_DISABLE_LOGGING:-}" ]]; then
-    source "${BASH_SOURCE[0]%/*}/../foundation/logging.sh" 2>/dev/null || true
+    # Loads nothing if the caller has its own log_* functions
+    _LOGGING_AS_DEPENDENCY=true source "${BASH_SOURCE[0]%/*}/../foundation/logging.sh" 2>/dev/null || true
 fi
 
 if [[ -z "${PC_DISABLE_LOGGING:-}" ]] && declare -F log_error >/dev/null 2>&1 \
@@ -266,6 +272,13 @@ to_project_relative() {
         return 1
     fi
 
+    # Absolute, without . and .. (symlinks are kept): on a relative path the
+    # search below never reached /, and /p/../etc counted as inside /p
+    abs_path="$(realpath -ms -- "$abs_path" 2>/dev/null)" || {
+        pc_log_error "Cannot normalize path: ${1:-} (needs realpath from GNU coreutils)"
+        return 1
+    }
+
     # Auto-detect project root if not provided
     if [[ -z "$project_root" ]]; then
         if [[ -n "${PROJECT_ROOT:-}" ]]; then
@@ -289,6 +302,10 @@ to_project_relative() {
         return 1
     fi
 
+    project_root="$(realpath -ms -- "$project_root" 2>/dev/null)" || {
+        pc_log_error "Cannot normalize project root"
+        return 1
+    }
     project_root="${project_root%/}"
     local rel_path="${abs_path#"$project_root"/}"
 

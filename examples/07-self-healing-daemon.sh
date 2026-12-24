@@ -4,10 +4,10 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Example: Self-Healing Daemon (resilient supervise loop)
-# Demonstrates combining retry, logging, secure-file-utils and alerts into a
-# crash-resilient supervisor that keeps a long-running command alive with:
+# Demonstrates combining retry, logging and alerts into a crash-resilient
+# supervisor that keeps a long-running command alive with:
 #   - exponential backoff between restarts (retry.sh)
-#   - a single-instance lock (secure-file-utils.sh, atomic write)
+#   - a single-instance lock (flock from util-linux)
 #   - an optional precondition gate (e.g. "wait for VPN/network")
 #   - optional alerting once failures pile up (alerts.sh)
 #
@@ -33,7 +33,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLKIT="${SCRIPT_DIR}/../src"
 
 source "${TOOLKIT}/foundation/logging.sh"
-source "${TOOLKIT}/foundation/secure-file-utils.sh"
 source "${TOOLKIT}/monitoring/alerts.sh"
 source "${TOOLKIT}/utilities/retry.sh"
 
@@ -56,22 +55,29 @@ FAILURE_ALERT_THRESHOLD="${FAILURE_ALERT_THRESHOLD:-3}"
 LOCK_FILE="${DAEMON_LOCK_FILE:-${TMPDIR:-/tmp}/.self-healing-daemon.lock}"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Single-instance lock (atomic write via secure-file-utils)
+# Single-instance lock (flock on descriptor 9)
+#
+# The kernel releases it when the last process holding the descriptor ends, also
+# after a crash. So there is no stale lock, and the file is never deleted: a
+# refused second instance must not be able to remove the lock of the first. The
+# workload inherits the descriptor on purpose. If only the supervisor is killed,
+# no second one can start the workload again while the old one is still running.
 # ─────────────────────────────────────────────────────────────────────────────
 acquire_lock() {
-    if [[ -f "$LOCK_FILE" ]]; then
-        local old_pid
-        old_pid=$(cat "$LOCK_FILE" 2>/dev/null)
-        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-            log_error "Another instance is already running (PID ${old_pid})"
-            exit 1
-        fi
-        log_warning "Removing stale lock file (PID ${old_pid} not running)"
+    # The name in /tmp is predictable: never write through a link put there
+    if [[ -L "$LOCK_FILE" ]]; then
+        log_error "Lock file ${LOCK_FILE} is a symbolic link"
+        exit 1
     fi
-    sfu_write_file "$$" "$LOCK_FILE" 600 || {
-        log_error "Could not acquire lock at ${LOCK_FILE}"
+    { exec 9<>"$LOCK_FILE"; } 2>/dev/null || {
+        log_error "Could not open lock file ${LOCK_FILE}"
         exit 1
     }
+    if ! flock -n 9; then
+        log_error "Another instance is already running (PID $(head -n 1 "$LOCK_FILE"))"
+        exit 1
+    fi
+    echo "$$" >"$LOCK_FILE"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,12 +86,8 @@ acquire_lock() {
 cleanup() {
     [[ -n "${_cleaned:-}" ]] && return 0
     _cleaned=1
-    log_info "Shutting down, releasing lock"
-    rm -f "$LOCK_FILE"
+    log_info "Shutting down"
 }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Precondition gate (generalized VPN/network readiness check)
@@ -110,8 +112,11 @@ log_info "Workload: ${SUPERVISE_CMD}"
 log_info "Max restarts: ${MAX_RESTARTS} (0 = unlimited)"
 
 acquire_lock
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
-attempt=0      # consecutive failures, drives backoff; reset after a clean run
+attempt=0     # consecutive failures, drives backoff; reset after a clean run
 restarts=0     # total cycles (used only for the demo cap)
 
 while true; do

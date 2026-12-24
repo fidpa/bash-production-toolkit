@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Error Handling Library
-# Version: 1.1.0
+# Version: 1.1.1
 #
 # Purpose:
 #   Domain-specific error handling with recovery suggestions for
@@ -45,6 +45,9 @@
 #   60 - Service error
 #
 # Changelog:
+#   v1.1.1 (2026-12-24): handle_docker_error() no longer removes a container in
+#     state "created": it never ran or failed to start, but is not broken.
+#     A missing log_* function gets a fallback
 #   v1.1.0 (2026-10-03): No eval on caller strings, include guard (ported from server repo)
 #     - SECURITY (CWE-95): handle_error() no longer evals recovery_action. It must
 #       name a defined function; anything else is refused with an error and the
@@ -89,6 +92,13 @@ else
 fi
 
 readonly _ERROR_HANDLING_LOADED=true
+
+# log_info alone does not mean that all of them exist: the script or another
+# library may have defined only some
+declare -F log_info >/dev/null    || log_info()    { echo "[INFO] $*" >&2; }
+declare -F log_error >/dev/null   || log_error()   { echo "[ERROR] $*" >&2; }
+declare -F log_warning >/dev/null || log_warning() { echo "[WARNING] $*" >&2; }
+declare -F log_debug >/dev/null   || log_debug()   { :; }
 
 # ============================================================================
 # COMPATIBILITY ALIASES
@@ -214,7 +224,13 @@ handle_docker_error() {
                 log_info "Container is running, checking health..."
                 check_container_health "$container"
                 ;;
-            "dead"|"created")
+            "created")
+                # Never ran, or its start failed (e.g. port in use): intact, and
+                # removing it would lose its start parameters
+                log_warning "Container $container was created but is not running, start it with: docker start $container"
+                suggest_docker_recovery "$container"
+                ;;
+            "dead")
                 log_info "Removing broken container..."
                 docker rm "$container" 2>/dev/null
                 suggest_docker_recovery "$container"
@@ -533,7 +549,7 @@ cleanup_and_exit() {
 # ============================================================================
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    echo "Error Handling Library v1.1.0"
+    echo "Error Handling Library v1.1.1"
     echo ""
     echo "Available functions:"
     echo "  - handle_error(exit_code, message, component, [recovery_function])"

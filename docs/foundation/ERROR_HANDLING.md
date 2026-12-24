@@ -1,4 +1,4 @@
-# Error Handling Library (v1.1.0)
+# Error Handling Library (v1.1.1)
 
 Domain-specific error handlers for Docker, network, and systemd services with automatic diagnostics and recovery suggestions.
 
@@ -105,8 +105,9 @@ Handle Docker container errors with automatic diagnostics.
 2. Check container state (`docker inspect`)
 3. If `exited`: attempt `docker start` (returns 0 on success)
 4. If `running`: run `check_container_health`
-5. If `dead` or `created`: remove the container and suggest recovery steps
-6. If the container does not exist: suggest recovery steps
+5. If `created` (never started, or its start failed): leave it alone and suggest `docker start`
+6. If `dead`: remove the container and suggest recovery steps
+7. If the container does not exist: suggest recovery steps
 
 Returns `ERROR_DOCKER` (20) unless the restart succeeded.
 
@@ -418,6 +419,9 @@ cleanup_and_exit [exit_code]
 
 Print an error/warning summary (only if `ERROR_COUNT` or `WARNING_COUNT` is non-zero) and exit with `exit_code` (default: 0).
 
+The default is 0 even if errors were counted, because a counted error can have been recovered.
+Pass the exit code if a failure has to reach cron or CI.
+
 **Example:**
 ```bash
 # At end of script
@@ -464,31 +468,48 @@ set_error_traps
 deploy_container() {
     local container="$1"
     local image="$2"
+    local previous=""
 
     log_info "Deploying ${container}"
 
     if ! docker pull "$image"; then
-        handle_docker_error "$container" "Failed to pull image"
-        return $ERROR_DOCKER
+        handle_error "$ERROR_DOCKER" "Failed to pull ${image}" "$container"
+        return
     fi
 
-    if ! docker stop "$container" 2>/dev/null; then
-        log_debug "Container not running, skipping stop"
+    # The name must be free for the new container. The old one stays under
+    # another name until the new one runs
+    if docker container inspect "$container" >/dev/null 2>&1; then
+        previous="${container}-previous"
+        docker rm -f "$previous" >/dev/null 2>&1   # left over from an aborted run
+        if ! docker stop "$container" || ! docker rename "$container" "$previous"; then
+            handle_error "$ERROR_DOCKER" "Failed to stop the old container" "$container"
+            return
+        fi
     fi
 
     if ! docker run -d --name "$container" "$image"; then
-        handle_docker_error "$container" "Failed to start container"
-        return $ERROR_DOCKER
+        docker rm -f "$container" >/dev/null 2>&1
+        if [[ -n "$previous" ]]; then
+            docker rename "$previous" "$container" && docker start "$container"
+        fi
+        handle_error "$ERROR_DOCKER" "Failed to start ${image}, old container restored" "$container"
+        return
     fi
 
-    log_success "Deployed ${container}"
+    [[ -z "$previous" ]] || docker rm "$previous"
+    log_notice "Deployed ${container}"
 }
 
-deploy_container "web" "nginx:latest"
-deploy_container "api" "myapp:latest"
+failed=0
+deploy_container "web" "nginx:latest" || failed=1
+deploy_container "api" "myapp:latest" || failed=1
 
-cleanup_and_exit
+cleanup_and_exit "$failed"
 ```
+
+`handle_docker_error` does not fit here: it starts an exited container, which would bring the
+old image back and report success.
 
 ### Network Health Monitor
 

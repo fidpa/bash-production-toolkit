@@ -1,4 +1,4 @@
-# Alerts Library (v2.1.0)
+# Alerts Library (v2.2.0)
 
 Generic webhook alerting with rate limiting, severity auto-derivation, and recovery notifications.
 Works with any Slack-compatible webhook: Mattermost, Slack, Discord, or custom endpoints.
@@ -60,7 +60,7 @@ send_alert "BACKUP_FAILED" "Disk full"
 | `ALERT_WEBHOOK_CACERT` | `<not set>` | Path to CA cert for self-signed TLS |
 | `ALERTS_PREFIX` | `[System]` | Prefix for all messages |
 | `RATE_LIMIT_SECONDS` | `1800` | Cooldown between identical alerts (30 min) |
-| `STATE_DIR` | `/var/lib/alerts` | Directory for state files |
+| `STATE_DIR` | `/var/lib/alerts` | Directory for state files. Under systemd the default is the unit's `StateDirectory=` (the first one of several) |
 | `ENABLE_RECOVERY_ALERTS` | `true` | Send recovery notifications |
 
 ### Supported Webhook Endpoints
@@ -71,15 +71,17 @@ The library sends Slack-compatible JSON `{"text": "..."}` payloads:
 |---------|-----------|
 | **Mattermost** | `https://your-mm.example.com/hooks/TOKEN` |
 | **Slack** | `https://hooks.slack.com/services/T/B/TOKEN` |
-| **Discord** | `https://discord.com/api/webhooks/ID/TOKEN` |
+| **Discord** | `https://discord.com/api/webhooks/ID/TOKEN/slack` |
 | **Custom** | Any endpoint accepting `{"text": "..."}` |
+
+Discord shows the URL without `/slack`. Append it: the plain URL rejects this format with HTTP 400.
 
 ## API Reference
 
 ### send_alert
 
 ```bash
-send_alert "ALERT_TYPE" "message" [emoji] [prefix]
+send_alert "ALERT_TYPE" "message" [emoji] [prefix] [rate_key]
 ```
 
 Send a rate-limited webhook alert. Severity and emoji are auto-derived from the alert type name.
@@ -91,6 +93,7 @@ Send a rate-limited webhook alert. Severity and emoji are auto-derived from the 
 | message | Yes | - | Alert message text |
 | emoji | No | (auto) | Override emoji (disables auto-derivation) |
 | prefix | No | `$ALERTS_PREFIX` | Override message prefix |
+| rate_key | No | ALERT_TYPE | Name of the cooldown this alert counts towards |
 
 **Severity Auto-Derivation:**
 
@@ -106,6 +109,10 @@ Send a rate-limited webhook alert. Severity and emoji are auto-derived from the 
 - Each `ALERT_TYPE` has an independent cooldown
 - Default: 30 minutes between identical alerts
 - Customize via `RATE_LIMIT_SECONDS`
+- If several instances share one `ALERT_TYPE`, give each its own `rate_key`. Otherwise the
+  first one silences the others for `RATE_LIMIT_SECONDS`
+- Without a writable `STATE_DIR` there is no rate limit: every call sends, and an error is
+  logged each time
 - Only a delivered alert uses up the cooldown: if delivery fails (including a missing
   `ALERT_WEBHOOK_URL`), no timestamp is left behind and the next call for the same
   `ALERT_TYPE` tries again instead of staying silent for `RATE_LIMIT_SECONDS`
@@ -115,7 +122,11 @@ Send a rate-limited webhook alert. Severity and emoji are auto-derived from the 
   curl's exit code is not used, because curl exits 0 on HTTP 4xx/5xx as well — a
   webhook that rejects the message (revoked token, deleted channel) is a failure
 - curl retries transient errors (timeouts, HTTP 408, 429, 500, 502, 503, 504) up to
-  3 times, 2 seconds apart (`--max-time 10` per attempt); the final status decides
+  3 times, 2 seconds apart or as long as the server asks for with `Retry-After`; the final
+  status decides. An attempt takes 10 seconds at most and no retry starts after 30 seconds,
+  so a call returns after 40 seconds at the latest
+- The URL, which contains the token, and the message are passed to curl on file descriptors.
+  Arguments would be visible to every local user in the process list
 - A failure is logged with its cause: `Webhook delivery failed: HTTP <code>`, or
   `Webhook delivery failed: no HTTP response (DNS, TLS or timeout)` when no HTTP
   response arrived at all (this also covers a refused connection)
@@ -123,6 +134,17 @@ Send a rate-limited webhook alert. Severity and emoji are auto-derived from the 
 **Returns:**
 - 0: Alert delivered (HTTP 2xx) or rate-limited (success)
 - 1: Error — missing `ALERT_WEBHOOK_URL`, no HTTP response, or any non-2xx HTTP status
+
+`ALERT_OUTCOME` tells the two successes apart. After the call it is `sent`, `suppressed`
+(rate-limited) or `failed`. It is a shell variable, so it is lost if `send_alert` runs in
+`$(...)` or in the background.
+
+```bash
+send_alert "SERVICE_DOWN" "nginx is down" "" "" "SERVICE_DOWN_nginx"
+if [[ "$ALERT_OUTCOME" == "suppressed" ]]; then
+    log_info "Already reported within the last ${RATE_LIMIT_SECONDS}s"
+fi
+```
 
 **Examples:**
 ```bash
@@ -173,9 +195,8 @@ It only sends if the marker file `${STATE_DIR}/.smart_<alert_type>_<identifier>`
   fixed ✅ emoji and `[Recovery]` prefix) and returns its result
 - The marker is removed before sending, so a failed delivery is not retried by the
   next call
-- The recovery goes through `send_alert`'s rate limit for `<alert_type>_RECOVERED`;
-  that type does not include the identifier, so two recoveries of the same
-  `alert_type` within `RATE_LIMIT_SECONDS` send only the first
+- The recovery goes through `send_alert`'s rate limit with the key
+  `<alert_type>_RECOVERED_<identifier>`, so each identifier has its own cooldown
 - `ENABLE_RECOVERY_ALERTS=false`: returns 0 without sending and leaves the marker in place
 
 **Example:**
@@ -199,7 +220,8 @@ For grace periods and downtime-aware recovery without managing marker files, use
 clear_rate_limit "alert_type"
 ```
 
-Clear rate limit for an alert type (useful for testing or manual reset).
+Clear rate limit for an alert type, or for a `rate_key` if one was given (useful for testing
+or manual reset).
 
 **Example:**
 ```bash
@@ -214,9 +236,12 @@ The library stores state in `STATE_DIR`:
 ```
 $STATE_DIR/
 ├── .last_alert_BACKUP_FAILED      # Timestamp of last alert (rate limiting)
-├── .last_alert_SERVICE_DOWN       # Per-alert-type rate limits
+├── .last_alert_SERVICE_DOWN       # Per alert type or rate_key
 └── .smart_service_down_nginx      # Recovery marker - created by the caller, not the library
 ```
+
+Characters other than letters, digits, `_`, `.` and `-` are dropped from the name, and a checksum
+is added so that `DISK_/var` and `DISK_var` stay apart.
 
 `.last_alert_*` files are written by `send_alert` and removed again when the delivery
 fails. `.smart_*` markers are only read and removed by `send_recovery_alert`; see
