@@ -25,8 +25,8 @@ Located in `src/foundation/`:
 | Library | Purpose | Key Functions |
 |---------|---------|---------------|
 | [logging.sh](../docs/foundation/LOGGING.md) | Structured logging on stderr, journal priorities under systemd, JSON, opt-in log file with rotation | `log_info()`, `log_error()`, `log_notice()` |
-| [simple-logging.sh](../docs/foundation/LOGGING.md#simple-loggingsh) | Lightweight logging for hooks and cross-platform scripts | `log()`, `warn()`, `error()` |
-| [secure-file-utils.sh](../docs/foundation/SECURE_FILE_UTILS.md) | Atomic file operations, path validation | `sfu_write_file()`, `sfu_atomic_copy()` |
+| [simple-logging.sh](../docs/foundation/LOGGING.md#simple-loggingsh) | Lightweight logging for hooks and cross-platform scripts | `log_info()`, `log_warning()`, `log_error()` |
+| [secure-file-utils.sh](../docs/foundation/SECURE_FILE_UTILS.md) | Atomic file operations, path validation | `sfu_write_file()`, `sfu_append_file()` |
 | [error-handling.sh](../docs/foundation/ERROR_HANDLING.md) | Domain-specific error handlers with recovery | `handle_docker_error()`, `handle_network_error()` |
 
 ### Monitoring Libraries
@@ -36,7 +36,7 @@ Located in `src/monitoring/`:
 | Library | Purpose | Key Functions |
 |---------|---------|---------------|
 | [alerts.sh](../docs/monitoring/ALERTS.md) | Generic webhook alerts with rate limiting (Mattermost/Slack/Discord) | `send_alert()`, `send_recovery_alert()` |
-| [smart-alerts.sh](../docs/monitoring/SMART_ALERTS.md) | Event tracking with grace periods and recovery | `track_event()`, `is_in_grace_period()` |
+| [smart-alerts.sh](../docs/monitoring/SMART_ALERTS.md) | Event tracking with grace periods and recovery | `sa_register_event()`, `sa_check_pending_alerts()` |
 
 ### Utility Libraries
 

@@ -52,9 +52,5 @@ if sfu_validate_path "${DEMO_DIR}/hello.txt" "$DEMO_DIR"; then
     echo "Path is valid"
 fi
 
-# Count lines
-log_info "Counting lines..."
-echo "Lines in append.txt: $(sfu_count_lines "${DEMO_DIR}/append.txt")"
-
 echo ""
 echo "=== Demo Complete ==="

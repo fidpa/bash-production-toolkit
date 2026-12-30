@@ -68,7 +68,7 @@ Feature requests are welcome! Please use the feature request template and provid
 3. **Test your changes**:
    ```bash
    # Run shellcheck on modified files
-   shellcheck src/your-library.sh
+   shellcheck --severity=warning src/your-library.sh
 
    # Test examples
    bash examples/your-example.sh
@@ -93,7 +93,7 @@ Feature requests are welcome! Please use the feature request template and provid
 
 ### Bash Style Guidelines
 
-- **ShellCheck**: All code must pass `shellcheck` with no warnings
+- **ShellCheck**: All code must pass `shellcheck --severity=warning` with no findings, CI runs the same
 - **Error Handling**: Use `set -uo pipefail` in all scripts
 - **Quoting**: Always quote variables: `"$var"` not `$var`
 - **Functions**: One responsibility per function (Single Responsibility Principle)

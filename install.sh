@@ -119,15 +119,30 @@ fi
 
 # Copy libraries
 log "Installing libraries..."
-cp -r "$SCRIPT_DIR/src" "$PREFIX/" || {
+cp -R "$SCRIPT_DIR/src" "$PREFIX/" || {
     error "Failed to copy libraries"
     exit 1
 }
 
+# A copy made without this script can hold the same libraries directly under the
+# prefix. Scripts that load them from there would keep running the old version
+for category in "$SCRIPT_DIR"/src/*/; do
+    category="$(basename "$category")"
+    # A link to the libraries just installed is no second copy
+    [[ "$PREFIX/$category" -ef "$PREFIX/src/$category" ]] && continue
+    for library in "$SCRIPT_DIR/src/$category"/*.sh; do
+        if [[ -e "$PREFIX/$category/$(basename "$library")" ]]; then
+            warn "$PREFIX/$category holds another copy of the libraries, which was not updated."
+            warn "Load them from $PREFIX/src/$category instead, then delete the other copy."
+            break
+        fi
+    done
+done
+
 # Copy examples (optional)
 if [[ -d "$SCRIPT_DIR/examples" ]]; then
     log "Installing examples..."
-    cp -r "$SCRIPT_DIR/examples" "$PREFIX/" || {
+    cp -R "$SCRIPT_DIR/examples" "$PREFIX/" || {
         warn "Failed to copy examples"
     }
 fi
@@ -135,13 +150,13 @@ fi
 # Copy documentation
 if [[ -d "$SCRIPT_DIR/docs" ]]; then
     log "Installing documentation..."
-    cp -r "$SCRIPT_DIR/docs" "$PREFIX/" || {
+    cp -R "$SCRIPT_DIR/docs" "$PREFIX/" || {
         warn "Failed to copy documentation"
     }
 fi
 
 # Create init script for easy sourcing
-cat > "$PREFIX/init.sh" <<'INIT_SCRIPT'
+cat > "$PREFIX/init.sh" <<'INIT_SCRIPT' || { error "Failed to write $PREFIX/init.sh"; exit 1; }
 #!/usr/bin/env bash
 # init.sh - Initialize Bash Production Toolkit
 

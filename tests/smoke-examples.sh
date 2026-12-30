@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 # https://github.com/fidpa/bash-production-toolkit
 #
-# Smoke test: run the dependency-free examples and assert they exit cleanly.
+# Smoke test: run the dependency-free examples and assert they exit cleanly and
+# cause no shell error, such as a call to a function that does not exist.
 # Examples requiring a webhook (03, 06) are skipped here.
 #
 # Usage:
@@ -19,10 +20,18 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 source "${TESTS_DIR}/lib/assert.sh"
 
+# Prints messages of the shell itself ("x.sh: line 5: foo: command not found").
+# The examples go on after such an error and still exit with 0
+shell_errors() {
+    grep -E '\.sh: line [0-9]+: ' <<<"$1"
+}
+
+# The examples run in the C locale: elsewhere Bash translates "line"
 echo "== examples: dependency-free smoke run =="
 for ex in 01-logging-basics 02-file-operations 04-device-detection 05-error-handling; do
-    bash "${EXAMPLES_DIR}/${ex}.sh" >/dev/null 2>&1
+    output=$(LC_ALL=C bash "${EXAMPLES_DIR}/${ex}.sh" 2>&1)
     assert_rc 0 "$?" "${ex}.sh exits cleanly"
+    assert_eq "" "$(shell_errors "$output")" "${ex}.sh causes no shell error"
 done
 assert_contains "$(bash "${EXAMPLES_DIR}/02-file-operations.sh" 2>&1)" "Path is valid" "02 accepts its own path"
 
@@ -30,8 +39,9 @@ echo "== example 07: self-healing daemon (fast demo) =="
 # Fast settings: zero backoff, isolated lock, terminates after 2 cycles.
 export DAEMON_LOCK_FILE="${WORK_DIR}/lock" STATE_DIR="${WORK_DIR}/alerts"
 export RETRY_BASE_DELAY=0 RETRY_MAX_DELAY=0 RETRY_JITTER=0
-MAX_RESTARTS=2 bash "${EXAMPLES_DIR}/07-self-healing-daemon.sh" >/dev/null 2>&1
+output=$(LC_ALL=C MAX_RESTARTS=2 bash "${EXAMPLES_DIR}/07-self-healing-daemon.sh" 2>&1)
 assert_rc 0 "$?" "07-self-healing-daemon.sh exits cleanly"
+assert_eq "" "$(shell_errors "$output")" "07-self-healing-daemon.sh causes no shell error"
 
 echo "== example 07: only one instance runs =="
 # The first instance runs until the file "stop" exists, 20 seconds at most

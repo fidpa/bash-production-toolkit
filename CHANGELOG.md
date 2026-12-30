@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.2] - 2026-12-30: One installation layout, and documentation that names existing functions
+
+The two documented ways to install the toolkit put the libraries in different places:
+`install.sh` under `<prefix>/src/`, the system-wide installation in `docs/SETUP.md` directly
+under the prefix. A script written for one did not find the libraries of the other. Both now
+use `<prefix>/src/`, the layout of the clone. The functions of the libraries are unchanged,
+and existing installations keep working.
+
+### Changed
+
+- **The system-wide installation puts the libraries under
+  `/usr/local/lib/bash-production-toolkit/src/`.** Option 3 in `docs/SETUP.md` runs
+  `install.sh --prefix` instead of `cp -r src/*`, and the sample configuration and cron file
+  there point to the new path.
+- **`install.sh` warns about a second copy of the libraries directly under the prefix.** Such a
+  copy is not updated, so scripts that load it would keep running the old version. The script
+  names the directory and leaves it in place.
+
+### Fixed
+
+- **`examples/02-file-operations.sh` runs without an error.** It called `sfu_count_lines`, which
+  does not exist, and still exited with 0.
+- **`src/README.md` lists functions that exist** for `simple-logging.sh`, `secure-file-utils.sh`
+  and `smart-alerts.sh`.
+- **`install.sh` exits with 1 when it cannot write `init.sh`.** It used to report a complete
+  installation.
+- **Links to the `simple-logging.sh` section of `docs/foundation/LOGGING.md` reach it.**
+- **The README counts the tested libraries correctly.** `path-calculator.sh` has unit tests, only
+  `simple-logging.sh` has none.
+- **The issue chooser links to the documentation** instead of GitHub Discussions, which this
+  repository does not use (`.github/ISSUE_TEMPLATE/config.yml`).
+
+### Tests and CI
+
+- `tests/test-install.sh` runs `install.sh` and the commands from `docs/SETUP.md` in a temp
+  directory. `tests/smoke-examples.sh` fails on shell errors such as an unknown function, and
+  `tests/test-docs.sh` checks the function names in `src/README.md` and the links between the
+  pages.
+- ShellCheck in `ci.yml` fails on warnings, as `CONTRIBUTING.md` asks for, and covers
+  `install.sh`. `simple-logging.sh` v1.2.2 has a directive for this and no other change.
+
+### Upgrade notes
+
+Only if you installed with `cp -r src/*` from `docs/SETUP.md`:
+
+1. Install again as described in option 3 of `docs/SETUP.md`.
+2. Add `/src` to the toolkit path in your scripts and configuration, for example
+   `TOOLKIT="/usr/local/lib/bash-production-toolkit/src"`.
+3. Delete `foundation/`, `monitoring/` and `utilities/` directly under the prefix.
+
+Until step 2, your scripts keep loading the old copy.
+
 ## [4.0.1] - 2026-12-24: Alerts that arrive, safer file writes, and libraries that leave the calling script alone
 
 This is the first published release of the 4.x line. `v4.0.0` is tagged, but no release was
@@ -869,7 +921,8 @@ documentation and a linting pipeline.
 - A CI pipeline running ShellCheck over the libraries
   (`.github/workflows/lint.yml`).
 
-[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.1...HEAD
+[Unreleased]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.2...HEAD
+[4.0.2]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.1...v4.0.2
 [4.0.1]: https://github.com/fidpa/bash-production-toolkit/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/fidpa/bash-production-toolkit/compare/v2.4.9...v3.0.0

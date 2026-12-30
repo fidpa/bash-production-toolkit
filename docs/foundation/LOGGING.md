@@ -2,7 +2,7 @@
 
 This document covers two logging libraries:
 - **logging.sh** (v3.1.0) - Full-featured structured logging (6-level, RFC 5424 aligned)
-- **simple-logging.sh** (v1.2.1) - Lightweight logging for simple scripts
+- **simple-logging.sh** (v1.2.2) - Lightweight logging for simple scripts
 
 ## Quick Decision Guide
 
@@ -443,7 +443,9 @@ stdout.
 
 ---
 
-# simple-logging.sh (v1.2.1)
+<a id="simple-loggingsh"></a>
+
+# simple-logging.sh (v1.2.2)
 
 Lightweight logging library for git hooks, simple scripts, and cross-platform use.
 

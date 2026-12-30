@@ -102,7 +102,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for:
 src/
 ├── foundation/           # Core libraries (no external dependencies)
 │   ├── logging.sh        # Structured logging (v3.1.0)
-│   ├── simple-logging.sh # Lightweight logging (v1.2.1)
+│   ├── simple-logging.sh # Lightweight logging (v1.2.2)
 │   ├── secure-file-utils.sh  # Atomic file ops (v2.0.0)
 │   └── error-handling.sh # Error handlers (v1.1.1)
 ├── monitoring/           # Alerting libraries

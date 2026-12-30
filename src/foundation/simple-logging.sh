@@ -4,7 +4,7 @@
 # https://github.com/fidpa/bash-production-toolkit
 #
 # Simple Logging Library
-# Version: 1.2.1
+# Version: 1.2.2
 #
 # Purpose:
 #   Lightweight logging for hooks and automated tasks with file + terminal output.
@@ -44,6 +44,7 @@
 # For systemd services, use logging.sh instead (journald integration).
 #
 # Changelog:
+#   v1.2.2 (2026-12-30): ShellCheck directive for LOG_DIR, no change in behavior
 #   v1.2.1 (2026-12-24): In the log file every line of a multi-line message has
 #     its own timestamp and level; SCRIPT_NAME stays writable for the script
 #   v1.2.0 (2026-07-15): Robustness fixes (ported from server repo review)
@@ -118,6 +119,7 @@ if [[ ! -d "${LOG_DIR_CANDIDATE}" ]]; then
 fi
 
 readonly LOG_FILE="${LOG_FILE_CANDIDATE}"
+# shellcheck disable=SC2034  # Not used here, but scripts that load the library can read it
 readonly LOG_DIR="${LOG_DIR_CANDIDATE}"
 
 # Create log file with secure permissions (owner read/write only)

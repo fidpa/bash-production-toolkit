@@ -38,9 +38,9 @@ and its own document under [docs/](docs/).
   systemd handlers of `error-handling.sh` have no macOS equivalent. `logging.sh`,
   and with it everything that loads it, needs Bash 4.2+; no library runs on the
   Bash 3.2 that ships as `/bin/bash` on macOS.
-- **The test suite does not cover everything.** Eight of the ten libraries have unit
+- **The test suite does not cover everything.** Nine of the ten libraries have unit
   tests, most of them for faults that were fixed, not for every function;
-  `simple-logging.sh` and `path-calculator.sh` have none of their own. See
+  `simple-logging.sh` has none of its own. See
   [Testing](#testing) for what that does and does not prove.
 
 ## Libraries
@@ -130,9 +130,11 @@ After installation, add to your .bashrc or .bash_profile:
 ```
 
 The help expands the prefix, so the path in those last lines shows up as your own
-home directory. The libraries keep their subdirectories under the prefix, so the
-source line that follows reads
-`source "${BASH_TOOLKIT_LIB}/foundation/logging.sh"`.
+home directory. The libraries are under `<prefix>/src/`, with the same subdirectories as
+in the clone, so the source line that follows reads
+`source "${BASH_TOOLKIT_LIB}/foundation/logging.sh"`. The system-wide installation in the
+[Setup Guide](docs/SETUP.md#option-3-system-wide-installation) uses the same script and
+layout.
 
 ## Configuration
 
@@ -212,14 +214,16 @@ bash tests/run-all.sh
 ```
 
 `run-all.sh` picks up every `test-*.sh` and `smoke-*.sh` in `tests/`: unit tests per
-library, and a smoke test that runs examples 01, 02, 04, 05 and 07 and fails if one of
-them exits non-zero. The unit tests replace `curl`, `docker`, `sudo` and `df` with
+library, a test of `install.sh` and of the system-wide installation in `docs/SETUP.md`
+that writes to a temp directory only, a check of the function names, links and versions in
+the documentation, and a smoke test that runs examples 01, 02, 04, 05 and 07 and fails if
+one of them exits non-zero or calls a function that does not exist. The unit tests replace `curl`, `docker`, `sudo` and `df` with
 functions, so they touch no service and need no privileges; only `jq` has to be
 installed. What they do not exercise is the journal, a real webhook, a real `sudo` and a
 real mount.
 
 CI (`ci.yml`) runs on every push and pull request against `main`: ShellCheck at
-`--severity=error` over `src`, `examples` and `tests`, a `bash -n` syntax check over
+`--severity=warning` over `src`, `examples`, `tests` and `install.sh`, a `bash -n` syntax check over
 the same files, and this suite. Pushing a `v*` tag runs the same checks on the tagged
 commit, and `release.yml` publishes the release only if they pass.
 

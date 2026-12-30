@@ -36,12 +36,21 @@ curl -O https://raw.githubusercontent.com/fidpa/bash-production-toolkit/main/src
 
 ### Option 3: System-Wide Installation
 
+Run this in the clone from option 1:
+
 ```bash
-sudo mkdir -p /usr/local/lib/bash-production-toolkit
-sudo cp -r src/* /usr/local/lib/bash-production-toolkit/
+sudo ./install.sh --prefix /usr/local/lib/bash-production-toolkit --skip-completion
 # Readable for everyone, writable for root only. X adds x to directories
-sudo chmod -R u=rwX,go=rX /usr/local/lib/bash-production-toolkit/
+sudo chmod -R u=rwX,go=rX /usr/local/lib/bash-production-toolkit
 ```
+
+The libraries are then in `/usr/local/lib/bash-production-toolkit/src/`, with the same
+subdirectories as in the clone. `install.sh` uses this layout for every prefix.
+
+If `foundation/`, `monitoring/` and `utilities/` are also directly under the prefix, they come from
+a copy made with `cp -r src/*`. `install.sh` warns about them and does not update them. Add `/src` to
+the path in your scripts, for example
+`TOOLKIT="/usr/local/lib/bash-production-toolkit/src"`, then delete the three directories.
 
 ## Basic Usage
 
@@ -235,7 +244,7 @@ Create a reusable configuration file:
 
 ```bash
 # /etc/bash-toolkit.conf
-TOOLKIT="/usr/local/lib/bash-production-toolkit"
+TOOLKIT="/usr/local/lib/bash-production-toolkit/src"
 
 # Logging (under systemd the journal is used automatically)
 LOG_LEVEL=INFO
@@ -263,7 +272,7 @@ source "${TOOLKIT}/monitoring/alerts.sh"
 
 ```bash
 # /etc/cron.d/my-monitor
-TOOLKIT=/usr/local/lib/bash-production-toolkit
+TOOLKIT=/usr/local/lib/bash-production-toolkit/src
 ALERT_WEBHOOK_URL=https://your-webhook-endpoint/TOKEN
 STATE_DIR=/var/lib/alerts
 
